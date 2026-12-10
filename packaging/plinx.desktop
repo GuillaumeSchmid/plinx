@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Plinx
+GenericName=Plaud recordings browser
+Comment=Browse Plaud recordings and download their audio, summary and transcript
+Exec=plinx
+Icon=audio-x-generic
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=plaud;recording;transcript;summary;
