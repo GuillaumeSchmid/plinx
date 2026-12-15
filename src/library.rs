@@ -4,8 +4,12 @@
 //! `id.txt` (the id alone), `summary.md`, `transcript.txt` and `audio.<ext>`. Every other folder under the
 //! root is a subfolder that can hold notes and further subfolders. Notes are
 //! found by their metadata, so they can also be moved around by hand.
+//!
+//! The `idx` file at the root lists the recordings that have been downloaded, one per
+//! line: the id, a tab, and the note's folder relative to the root. The startup download
+//! skips them, even when their note is gone (deleted on purpose).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,6 +32,8 @@ pub const KNOWLEDGE_FILE: &str = "CLAUDE.md";
 /// The folder at the root where Claude writes the state of the projects, one file per
 /// subject. It is not a subfolder for notes.
 pub const PROJECTS_DIR: &str = "notes";
+/// At the root: the recordings downloaded and their note folders (see the module docs).
+pub const INDEX_FILE: &str = "idx";
 /// Audio is saved as `audio.<ext>`, the extension depending on the source.
 pub const AUDIO_STEM: &str = "audio";
 /// How deep subfolders are looked for.
@@ -71,6 +77,8 @@ pub struct Library {
     notes: HashMap<String, Note>,
     /// Subfolders, relative to the root. Always holds the root itself, as the empty path.
     folders: BTreeSet<PathBuf>,
+    /// The content of the `idx` file: note folders by recording id.
+    index: BTreeMap<String, PathBuf>,
 }
 
 impl Library {
@@ -82,7 +90,58 @@ impl Library {
         };
         library.folders.insert(PathBuf::new());
         library.walk(PathBuf::new(), 0);
+        library.index = read_index(&library.root.join(INDEX_FILE));
+        // Notes moved by hand: the index follows them (best effort, it is rewritten later).
+        let mut moved = false;
+        for (id, dir) in &mut library.index {
+            if let Some(note) = library.notes.get(id)
+                && note.dir != *dir
+            {
+                dir.clone_from(&note.dir);
+                moved = true;
+            }
+        }
+        if moved {
+            let _ = library.save_index();
+        }
         library
+    }
+
+    /// Whether the recording `id` is in the `idx` file.
+    pub fn is_indexed(&self, id: &str) -> bool {
+        self.index.contains_key(id)
+    }
+
+    /// The `idx` file: note folders by recording id.
+    pub fn index(&self) -> &BTreeMap<String, PathBuf> {
+        &self.index
+    }
+
+    /// Puts the note of `id` in the `idx` file (or updates its folder there).
+    pub fn add_to_index(&mut self, id: &str) -> Result<()> {
+        let dir = &self
+            .notes
+            .get(id)
+            .ok_or("this recording has no saved note")?
+            .dir;
+        if self.index.get(id) == Some(dir) {
+            return Ok(());
+        }
+        self.index.insert(id.to_owned(), dir.clone());
+        self.save_index()
+    }
+
+    fn save_index(&self) -> Result<()> {
+        let text: String = self
+            .index
+            .iter()
+            .map(|(id, dir)| format!("{id}\t{}\n", display_folder(dir).trim_start_matches('/')))
+            .collect();
+        let path = self.root.join(INDEX_FILE);
+        let tmp = self.root.join(format!("{INDEX_FILE}.tmp"));
+        fs::write(&tmp, text)
+            .and_then(|()| fs::rename(&tmp, &path))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
     fn walk(&mut self, rel: PathBuf, depth: usize) {
@@ -227,6 +286,9 @@ impl Library {
         })?;
         let note = self.notes.get_mut(id).expect("checked above");
         note.dir = dest.clone();
+        if self.is_indexed(id) {
+            self.add_to_index(id)?;
+        }
         Ok(dest)
     }
 }
@@ -260,6 +322,20 @@ pub fn write_id_if_missing(dir: &Path, id: &str) -> Result<()> {
         return Ok(());
     }
     fs::write(&path, format!("{id}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Reads an `idx` file: `id<TAB>folder` lines (any whitespace after the id works too).
+/// A missing or unreadable file is an empty index.
+fn read_index(path: &Path) -> BTreeMap<String, PathBuf> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let (id, dir) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            (id.to_owned(), PathBuf::from(dir.trim()))
+        })
+        .collect()
 }
 
 fn saved_kinds(dir: &Path) -> BTreeSet<ContentKind> {
@@ -424,6 +500,36 @@ mod tests {
         let err = lib.move_note("f_a", Path::new("Archive")).unwrap_err();
         assert!(err.contains("/Archive/Meeting already exists"), "{err}");
         assert!(lib.move_note("f_zzz", Path::new("")).is_err());
+    }
+
+    #[test]
+    fn keeps_the_index_of_downloaded_recordings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        note(root, "Inbox/Meeting", "f_a", &["summary.md"]);
+        note(root, "Weekly sync", "f_b", &[]);
+        let mut lib = Library::scan(root);
+        assert!(!root.join(INDEX_FILE).exists());
+        lib.add_to_index("f_b").unwrap();
+        lib.add_to_index("f_a").unwrap();
+        assert!(lib.add_to_index("f_zzz").is_err());
+        let idx = || fs::read_to_string(root.join(INDEX_FILE)).unwrap();
+        assert_eq!(idx(), "f_a\tInbox/Meeting\nf_b\tWeekly sync\n");
+
+        // Moved by the app, then by hand: the index follows.
+        lib.move_note("f_a", Path::new("Archive")).unwrap();
+        assert_eq!(idx(), "f_a\tArchive/Meeting\nf_b\tWeekly sync\n");
+        fs::rename(root.join("Weekly sync"), root.join("Archive/Weekly sync")).unwrap();
+        let lib = Library::scan(root);
+        assert_eq!(idx(), "f_a\tArchive/Meeting\nf_b\tArchive/Weekly sync\n");
+
+        // A deleted note stays listed; hand-written lines with spaces are read too.
+        fs::remove_dir_all(root.join("Archive/Meeting")).unwrap();
+        fs::write(root.join(INDEX_FILE), idx() + "\nf_c  Some folder/Note x\n").unwrap();
+        let lib2 = Library::scan(root);
+        assert!(lib2.is_indexed("f_a") && lib2.note("f_a").is_none());
+        assert_eq!(lib2.index()["f_c"], Path::new("Some folder/Note x"));
+        assert!(lib.is_indexed("f_b") && !lib.is_indexed("f_c"));
     }
 
     #[test]

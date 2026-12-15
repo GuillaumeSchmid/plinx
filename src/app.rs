@@ -1,10 +1,12 @@
 //! The egui user interface.
 
+use std::collections::VecDeque;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use egui::{
     Align, CentralPanel, CollapsingHeader, ComboBox, Context, Id, Key, KeyboardShortcut, Layout,
@@ -15,7 +17,7 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use crate::acp::{Assistant, Event, Sandbox, Session, SessionConfig};
 use crate::config::{Config, expand_home};
 use crate::library::{
-    AUDIO_STEM, KNOWLEDGE_FILE, Library, NoteMeta, ORIGINAL_SUMMARY_FILE, PROJECTS_DIR,
+    AUDIO_STEM, INDEX_FILE, KNOWLEDGE_FILE, Library, NoteMeta, ORIGINAL_SUMMARY_FILE, PROJECTS_DIR,
     REVIEW_FILE, SUMMARY_FILE, TRANSCRIPT_FILE, display_folder, parse_folder, write_id_if_missing,
     write_meta, write_meta_if_missing,
 };
@@ -37,12 +39,20 @@ const SYNC_ICON: &str = "↻";
 /// Opens the parameters dialog.
 const PARAMETERS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 
+/// How many times a download is tried.
+const DOWNLOAD_ATTEMPTS: u32 = 3;
+/// The wait before trying a failed download again.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
 /// Which of the app's executors runs a job.
 #[derive(Clone, Copy)]
 enum Pool {
     Background,
     Foreground,
-    Sync,
+    /// A download the user asked for: the next one on the download thread.
+    Download,
+    /// A download of the startup download: after those the user asked for.
+    Bulk,
 }
 
 /// What asking for a download did.
@@ -107,6 +117,15 @@ pub enum Executor {
     Inline,
     /// On a pool of worker threads.
     Pool(Sender<Job>),
+    /// On one worker thread, urgent jobs first.
+    Serial(Arc<SerialQueue>),
+}
+
+/// The jobs of an [`Executor::Serial`]: urgent ones, then the others.
+#[derive(Default)]
+pub struct SerialQueue {
+    jobs: Mutex<[VecDeque<Job>; 2]>,
+    ready: Condvar,
 }
 
 impl Executor {
@@ -128,11 +147,37 @@ impl Executor {
         Self::Pool(tx)
     }
 
-    fn spawn(&self, job: Job) {
+    /// One worker thread, which takes the urgent jobs first. The thread lives as long as
+    /// the app.
+    pub fn serial() -> Self {
+        let queue = Arc::new(SerialQueue::default());
+        let worker = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            loop {
+                let mut jobs = worker.jobs.lock().expect("job queue poisoned");
+                let job = loop {
+                    match jobs.iter_mut().find_map(VecDeque::pop_front) {
+                        Some(job) => break job,
+                        None => jobs = worker.ready.wait(jobs).expect("job queue poisoned"),
+                    }
+                };
+                drop(jobs);
+                job();
+            }
+        });
+        Self::Serial(queue)
+    }
+
+    fn spawn(&self, job: Job, urgent: bool) {
         match self {
             Self::Inline => job(),
             Self::Pool(tx) => {
                 let _ = tx.send(job);
+            }
+            Self::Serial(queue) => {
+                let mut jobs = queue.jobs.lock().expect("job queue poisoned");
+                jobs[usize::from(!urgent)].push_back(job);
+                queue.ready.notify_one();
             }
         }
     }
@@ -251,10 +296,12 @@ pub struct PlinxApp {
     make_backend: Option<BackendFactory>,
     /// Listing and details.
     background: Executor,
-    /// What the user asked for: content to view and downloads.
+    /// Content the user opened.
     foreground: Executor,
-    /// Downloads of everything not saved yet, at startup.
-    sync: Executor,
+    /// Downloads, one at a time (those the user asked for before the startup download).
+    download_thread: Executor,
+    /// The wait before trying a failed download again.
+    retry_delay: Duration,
     /// Requests to Claude, one at a time.
     agent: Executor,
     tx: Sender<Msg>,
@@ -407,6 +454,12 @@ impl PlinxApp {
 
     /// Whether to download everything not saved yet once the recordings are listed (not
     /// saved; the config file's setting otherwise).
+    /// Sets the wait before trying a failed download again (1 s by default).
+    pub fn with_retry_delay(mut self, delay: Duration) -> Self {
+        self.retry_delay = delay;
+        self
+    }
+
     pub fn with_download_all_at_start(mut self, on: bool) -> Self {
         self.download_all_at_start = on;
         self.download_all_pending = on;
@@ -429,7 +482,12 @@ impl PlinxApp {
             make_backend: None,
             background: pool(4),
             foreground: pool(3),
-            sync: pool(2),
+            download_thread: if inline {
+                Executor::Inline
+            } else {
+                Executor::serial()
+            },
+            retry_delay: RETRY_DELAY,
             agent: pool(1),
             tx,
             rx,
@@ -681,15 +739,17 @@ impl PlinxApp {
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let executor = match pool {
-            Pool::Background => &self.background,
-            Pool::Foreground => &self.foreground,
-            Pool::Sync => &self.sync,
+        let (executor, urgent) = match pool {
+            Pool::Background => (&self.background, true),
+            Pool::Foreground => (&self.foreground, true),
+            Pool::Download => (&self.download_thread, true),
+            Pool::Bulk => (&self.download_thread, false),
         };
-        executor.spawn(Box::new(move || {
+        let job = move || {
             let _ = tx.send(work(&*backend));
             ctx.request_repaint();
-        }));
+        };
+        executor.spawn(Box::new(job), urgent);
     }
 
     fn refresh(&mut self, ctx: &Context) {
@@ -744,7 +804,7 @@ impl PlinxApp {
     /// a new one in the target folder), unless it is saved there already. Returns whether
     /// it was saved already.
     pub fn start_download(&mut self, ctx: &Context, id: &str, kind: ContentKind) -> bool {
-        self.download_in(ctx, id, kind, Pool::Foreground, false) == Start::Saved
+        self.download_in(ctx, id, kind, Pool::Download, false) == Start::Saved
     }
 
     /// Whether the note of `id` has `kind`.
@@ -752,6 +812,32 @@ impl PlinxApp {
         self.library
             .note(id)
             .is_some_and(|n| n.saved.contains(&kind))
+    }
+
+    /// Whether the note of `id` has everything Plaud has for it (as far as its details
+    /// tell), with no download of it running.
+    fn is_complete(&self, id: &str) -> bool {
+        let Some(details) = self
+            .files
+            .iter()
+            .find(|r| r.entry.id == id)
+            .and_then(FileRow::details)
+        else {
+            return false;
+        };
+        self.library.note(id).is_some()
+            && !self.is_downloading(id)
+            && ContentKind::ALL
+                .iter()
+                .all(|&k| !k.available_in(details) || self.is_saved(id, k))
+    }
+
+    /// Lists `id` in the `idx` file once all of it is downloaded.
+    fn index_if_complete(&mut self, id: &str) -> Result<()> {
+        if self.is_complete(id) {
+            self.library.add_to_index(id)?;
+        }
+        Ok(())
     }
 
     /// Whether a download of `id` is running.
@@ -805,7 +891,7 @@ impl PlinxApp {
             self.contents.remove(&(id.to_owned(), kind));
             self.downloads.remove(&(id.to_owned(), kind));
             if details.as_ref().is_none_or(|d| kind.available_in(d)) {
-                self.download_in(ctx, id, kind, Pool::Foreground, true);
+                self.download_in(ctx, id, kind, Pool::Download, true);
             }
         }
         self.notice = Some(Ok(format!("Downloading “{}” again", meta.name)));
@@ -851,8 +937,16 @@ impl PlinxApp {
         };
         self.downloads.insert(key, Loadable::Loading);
         let id = id.to_owned();
+        let retry_delay = self.retry_delay;
         self.spawn(ctx, pool, move |b| {
-            let result = download(b, kind, &root.join(&dir), &meta, cached);
+            let mut result = download(b, kind, &root.join(&dir), &meta, cached.clone());
+            for _ in 1..DOWNLOAD_ATTEMPTS {
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::sleep(retry_delay);
+                result = download(b, kind, &root.join(&dir), &meta, cached.clone());
+            }
             Msg::Downloaded {
                 id,
                 kind,
@@ -913,10 +1007,14 @@ impl PlinxApp {
                     dir,
                     result,
                 } => {
-                    if result.is_ok() && root == self.library.root() {
+                    let saved_here = result.is_ok() && root == self.library.root();
+                    if saved_here {
                         self.library.record_saved(&id, &dir, kind);
                     }
-                    self.downloads.insert((id, kind), result.into());
+                    self.downloads.insert((id.clone(), kind), result.into());
+                    if saved_here && let Err(e) = self.index_if_complete(&id) {
+                        self.notice = Some(Err(e));
+                    }
                 }
                 Msg::Agent { run, event } if self.is_current_run(run) => self.add_event(event),
                 Msg::AgentDone {
@@ -1146,36 +1244,39 @@ impl PlinxApp {
         });
         self.conversation_open = true;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        self.agent.spawn(Box::new(move || {
-            let mut on_event = |event| {
-                let _ = tx.send(Msg::Agent { run, event });
+        self.agent.spawn(
+            Box::new(move || {
+                let mut on_event = |event| {
+                    let _ = tx.send(Msg::Agent { run, event });
+                    ctx.request_repaint();
+                };
+                let started = match (session, start) {
+                    (Some(session), _) => Ok(session),
+                    (None, Some(config)) => assistant.start(config, &mut on_event),
+                    (None, None) => Err("the conversation is over".to_owned()),
+                };
+                let (session, result) = match started {
+                    Ok(mut session) => {
+                        let result = session.prompt(&prompt, &cancel, &mut on_event);
+                        (Some(session), result)
+                    }
+                    Err(e) => (None, Err(e)),
+                };
+                let result = result.and_then(|answer| {
+                    if let Some(path) = answer_file {
+                        keep_answer(&path, &answer, first)?;
+                    }
+                    Ok(answer)
+                });
+                let _ = tx.send(Msg::AgentDone {
+                    run,
+                    result,
+                    session,
+                });
                 ctx.request_repaint();
-            };
-            let started = match (session, start) {
-                (Some(session), _) => Ok(session),
-                (None, Some(config)) => assistant.start(config, &mut on_event),
-                (None, None) => Err("the conversation is over".to_owned()),
-            };
-            let (session, result) = match started {
-                Ok(mut session) => {
-                    let result = session.prompt(&prompt, &cancel, &mut on_event);
-                    (Some(session), result)
-                }
-                Err(e) => (None, Err(e)),
-            };
-            let result = result.and_then(|answer| {
-                if let Some(path) = answer_file {
-                    keep_answer(&path, &answer, first)?;
-                }
-                Ok(answer)
-            });
-            let _ = tx.send(Msg::AgentDone {
-                run,
-                result,
-                session,
-            });
-            ctx.request_repaint();
-        }));
+            }),
+            true,
+        );
     }
 
     /// Sends what the user typed to Claude: in the open conversation (with a reminder to
@@ -1244,6 +1345,8 @@ impl PlinxApp {
         self.download_all_pending = false;
         let mut todo = Vec::new();
         let mut errors = Vec::new();
+        let mut listed = 0;
+        let mut complete = Vec::new();
         for row in &self.files {
             let Some(details) = row.details() else {
                 continue; // details failed: what is available is unknown
@@ -1255,6 +1358,14 @@ impl PlinxApp {
             {
                 errors.push(e);
             }
+            if self.library.is_indexed(id) {
+                listed += 1;
+                continue;
+            }
+            if self.is_complete(id) {
+                complete.push(id.clone());
+                continue;
+            }
             for kind in ContentKind::ALL {
                 let saved = note.is_some_and(|n| n.saved.contains(&kind));
                 if kind.available_in(details)
@@ -1265,16 +1376,25 @@ impl PlinxApp {
                 }
             }
         }
+        for id in complete {
+            if let Err(e) = self.library.add_to_index(&id) {
+                errors.push(e);
+            }
+        }
+        let skipped = match listed {
+            0 => String::new(),
+            n => format!(" ({n} already downloaded, listed in {INDEX_FILE})"),
+        };
         self.notice = match (errors.first(), todo.len()) {
             (Some(e), _) => Some(Err(e.clone())),
-            (None, 0) => Some(Ok("All recordings are saved".to_owned())),
+            (None, 0) => Some(Ok(format!("All recordings are saved{skipped}"))),
             (None, n) => Some(Ok(format!(
-                "Downloading {n} missing file(s) into {}",
+                "Downloading {n} missing file(s) into {}{skipped}",
                 root.display()
             ))),
         };
         for (id, kind) in todo {
-            self.download_in(ctx, &id, kind, Pool::Sync, false);
+            self.download_in(ctx, &id, kind, Pool::Bulk, false);
         }
     }
 
@@ -2256,6 +2376,35 @@ mod tests {
             "2026-12-10 13:06 UTC"
         );
         assert_eq!(format_time("-"), "-");
+    }
+
+    #[test]
+    fn downloads_run_one_at_a_time_urgent_first() {
+        let executor = Executor::serial();
+        let (tx, rx) = channel();
+        let (release, wait) = channel::<()>();
+        let log = |name: &'static str| {
+            let tx = tx.clone();
+            Box::new(move || tx.send(name).unwrap()) as Job
+        };
+        // The worker is busy with the first job while the others queue.
+        let first = tx.clone();
+        let (started, is_started) = channel();
+        executor.spawn(
+            Box::new(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                first.send("first").unwrap();
+            }),
+            false,
+        );
+        is_started.recv().unwrap();
+        executor.spawn(log("bulk 1"), false);
+        executor.spawn(log("bulk 2"), false);
+        executor.spawn(log("urgent"), true);
+        release.send(()).unwrap();
+        let order: Vec<_> = (0..4).map(|_| rx.recv().unwrap()).collect();
+        assert_eq!(order, ["first", "urgent", "bulk 1", "bulk 2"]);
     }
 
     #[test]

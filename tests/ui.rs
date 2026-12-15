@@ -1,8 +1,9 @@
 //! UI tests driven by egui_kittest, against an in-memory Plaud backend.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use egui::accesskit::{Role, Toggled};
 use egui_kittest::Harness;
@@ -25,6 +26,9 @@ struct MockBackend {
     recordings: Vec<Recording>,
     list_error: Option<String>,
     calls: Mutex<Vec<String>>,
+    /// Audio downloads so far; the first `audio_failures` of them fail.
+    audio_calls: Arc<AtomicU32>,
+    audio_failures: u32,
 }
 
 impl MockBackend {
@@ -118,6 +122,9 @@ impl Backend for MockBackend {
     }
 
     fn download_audio(&self, id: &str, dest_stem: &Path) -> Result<PathBuf> {
+        if self.audio_calls.fetch_add(1, Ordering::SeqCst) < self.audio_failures {
+            return Err("connection reset".into());
+        }
         let path = dest_stem.with_extension("ogg");
         std::fs::write(&path, format!("audio of {id}")).map_err(|e| e.to_string())?;
         Ok(path)
@@ -629,6 +636,102 @@ fn downloads_everything_missing_at_startup() {
             format!("{id}\n")
         );
     }
+}
+
+#[test]
+fn downloaded_recordings_are_indexed_and_not_downloaded_again() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = root.path().join("idx");
+    existing_note(root.path(), "Archive/Old", "f_a");
+    let start = |backend: MockBackend| {
+        harness_with(
+            PlinxApp::new_inline(backend)
+                .with_notes_root(root.path())
+                .with_download_all_at_start(true),
+        )
+    };
+    let harness = start(MockBackend::sample());
+    harness.get_by_label("7 saved");
+    assert_eq!(
+        std::fs::read_to_string(&idx).unwrap(),
+        "f_a\tArchive/Old\nf_b\tMiddle meeting\nf_c\tNewest meeting\n"
+    );
+    drop(harness);
+
+    // Notes deleted or incomplete since: what is listed is not downloaded again.
+    std::fs::remove_dir_all(root.path().join("Newest meeting")).unwrap();
+    std::fs::remove_file(root.path().join("Middle meeting/audio.ogg")).unwrap();
+    let backend = MockBackend::sample();
+    let audio_calls = Arc::clone(&backend.audio_calls);
+    let mut harness = start(backend);
+    harness.get_by_label("All recordings are saved (3 already downloaded, listed in idx)");
+    assert!(!root.path().join("Newest meeting").exists());
+    assert_eq!(audio_calls.load(Ordering::SeqCst), 0);
+
+    // Downloading it by hand still works, and the index follows a move.
+    harness.get_by_label("Middle meeting").click();
+    harness.run();
+    harness.get_by_label_contains("Download again").click();
+    harness.run();
+    assert!(root.path().join("Middle meeting/audio.ogg").is_file());
+    std::fs::create_dir(root.path().join("Done")).unwrap();
+    std::fs::rename(
+        root.path().join("Middle meeting"),
+        root.path().join("Done/Middle meeting"),
+    )
+    .unwrap();
+    drop(harness);
+    start(MockBackend::sample());
+    assert_eq!(
+        std::fs::read_to_string(&idx).unwrap(),
+        "f_a\tArchive/Old\nf_b\tDone/Middle meeting\nf_c\tNewest meeting\n"
+    );
+}
+
+#[test]
+fn failed_downloads_are_tried_again_after_a_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = MockBackend {
+        audio_failures: 2,
+        ..MockBackend::sample()
+    };
+    let audio_calls = Arc::clone(&backend.audio_calls);
+    let app = PlinxApp::new_inline(backend)
+        .with_notes_root(root.path())
+        .with_retry_delay(Duration::from_millis(50))
+        .with_download_all_at_start(true);
+    let started = Instant::now();
+    let harness = harness_with(app);
+    // The first audio failed twice, then came on the third try.
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    harness.get_by_label("8 saved");
+    assert_eq!(audio_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("idx"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+
+    // Three failures: the download fails, and the recording is not listed.
+    let root = tempfile::tempdir().unwrap();
+    let backend = MockBackend {
+        audio_failures: 3,
+        ..MockBackend::sample()
+    };
+    let audio_calls = Arc::clone(&backend.audio_calls);
+    let app = PlinxApp::new_inline(backend)
+        .with_notes_root(root.path())
+        .with_retry_delay(Duration::ZERO)
+        .with_download_all_at_start(true);
+    let harness = harness_with(app);
+    harness.get_by_label("7 saved");
+    assert_eq!(audio_calls.load(Ordering::SeqCst), 5);
+    let idx = std::fs::read_to_string(root.path().join("idx")).unwrap();
+    assert_eq!(idx.lines().count(), 2, "{idx}");
+    assert!(!root.path().join("Newest meeting/audio.ogg").exists());
+    assert!(!idx.contains("f_c"), "{idx}");
 }
 
 #[test]
