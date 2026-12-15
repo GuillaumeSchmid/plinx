@@ -19,7 +19,7 @@ use crate::library::{
     REVIEW_FILE, SUMMARY_FILE, TRANSCRIPT_FILE, display_folder, parse_folder, write_id_if_missing,
     write_meta, write_meta_if_missing,
 };
-use crate::plaud::{Backend, ContentKind, FileDetails, FileEntry, PAGE_SIZE, Result};
+use crate::plaud::{Backend, ContentKind, FileDetails, FileEntry, PAGE_SIZE, Page, Result};
 use crate::prompts;
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -213,8 +213,7 @@ struct Parameters {
 enum Msg {
     Page {
         generation: u64,
-        page: u32,
-        result: Result<Vec<FileEntry>>,
+        result: Result<Page>,
     },
     Details {
         generation: u64,
@@ -698,15 +697,14 @@ impl PlinxApp {
         self.generation += 1;
         self.listing = Loadable::Loading;
         self.files.clear();
-        self.request_page(ctx, 1);
+        self.request_page(ctx, None);
     }
 
-    fn request_page(&self, ctx: &Context, page: u32) {
+    fn request_page(&self, ctx: &Context, cursor: Option<String>) {
         let generation = self.generation;
         self.spawn(ctx, Pool::Background, move |b| Msg::Page {
             generation,
-            page,
-            result: b.list_page(page, PAGE_SIZE),
+            result: b.list_page(cursor.as_deref(), PAGE_SIZE),
         });
     }
 
@@ -869,13 +867,8 @@ impl PlinxApp {
     fn poll(&mut self, ctx: &Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Page {
-                    generation,
-                    page,
-                    result,
-                } if generation == self.generation => match result {
-                    Ok(entries) => {
-                        let full_page = entries.len() >= PAGE_SIZE as usize;
+                Msg::Page { generation, result } if generation == self.generation => match result {
+                    Ok(Page { entries, next }) => {
                         for entry in entries {
                             if self.files.iter().any(|r| r.entry.id == entry.id) {
                                 continue;
@@ -892,10 +885,9 @@ impl PlinxApp {
                             });
                         }
                         self.sort();
-                        if full_page {
-                            self.request_page(ctx, page + 1);
-                        } else {
-                            self.listing = Loadable::Ready(());
+                        match next {
+                            Some(cursor) => self.request_page(ctx, Some(cursor)),
+                            None => self.listing = Loadable::Ready(()),
                         }
                     }
                     Err(e) => self.listing = Loadable::Failed(e),
@@ -2135,6 +2127,9 @@ fn details_grid(ui: &mut Ui, d: &FileDetails) {
                 ("Transcript", yes_no(d.transcript)),
                 ("Summary", yes_no(d.summary)),
             ] {
+                if value.is_empty() {
+                    continue; // such as the serial number, which newer CLIs do not give
+                }
                 ui.label(RichText::new(key).strong());
                 ui.label(value);
                 ui.end_row();

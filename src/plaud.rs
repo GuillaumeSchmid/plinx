@@ -4,23 +4,39 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Page size used when listing recordings (the CLI accepts 10..=100).
-pub const PAGE_SIZE: u32 = 100;
+use serde_json::Value;
 
-/// One row of `plaud files`.
+/// Page size used when listing recordings (the CLI accepts up to 100).
+pub const PAGE_SIZE: u32 = 100;
+/// Characters per page when reading a text content (the CLI accepts up to 16000).
+const TEXT_PAGE: u32 = 16000;
+/// Items per page when reading a list content, such as a transcript (up to 500).
+const ITEMS_PAGE: u32 = 500;
+
+/// A page of recordings, and where the next one starts if there is one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    pub entries: Vec<FileEntry>,
+    /// The cursor of the next page; `None` after the last one.
+    pub next: Option<String>,
+}
+
+/// A recording in a listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
     pub id: String,
-    /// Possibly truncated by the CLI table; the full name is in [`FileDetails`].
+    /// Possibly truncated (by the old CLI table); the full name is in [`FileDetails`].
     pub name: String,
     /// `YYYY-MM-DD`.
     pub date: String,
+    /// Such as `57m59s`.
     pub duration: String,
 }
 
-/// Output of `plaud file <id>`.
+/// The details of a recording. Times are ISO 8601, such as `2026-12-10T13:06:22.000Z`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileDetails {
     pub id: String,
@@ -73,8 +89,9 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// Everything the UI needs from Plaud. Implemented by [`CliBackend`], and by mocks in tests.
 pub trait Backend: Send + Sync + 'static {
-    /// One page (1-based) of recordings.
-    fn list_page(&self, page: u32, page_size: u32) -> Result<Vec<FileEntry>>;
+    /// A page of recordings, newest first: the first one without a cursor, the next ones
+    /// with the cursor the previous page gave.
+    fn list_page(&self, cursor: Option<&str>, page_size: u32) -> Result<Page>;
     fn details(&self, id: &str) -> Result<FileDetails>;
     /// The AI summary, as markdown.
     fn summary(&self, id: &str) -> Result<String>;
@@ -85,9 +102,13 @@ pub trait Backend: Send + Sync + 'static {
     fn download_audio(&self, id: &str, dest_stem: &Path) -> Result<PathBuf>;
 }
 
-/// Runs the `plaud` executable.
+/// Runs the `plaud` executable: its `recordings` commands, or for a CLI too old to have
+/// them, the commands that came before (`files`, `file`, `summary`, `transcript`, `audio`).
+/// Newer CLIs refuse those with some logins.
 pub struct CliBackend {
     program: PathBuf,
+    /// Whether the CLI has the `recordings` commands; asked once.
+    has_recordings: OnceLock<bool>,
 }
 
 impl Default for CliBackend {
@@ -101,6 +122,63 @@ impl CliBackend {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            has_recordings: OnceLock::new(),
+        }
+    }
+
+    fn has_recordings(&self) -> bool {
+        *self.has_recordings.get_or_init(|| {
+            self.run(&["recordings", "list", "--help"])
+                .is_ok_and(|help| help.contains("--cursor"))
+        })
+    }
+
+    /// Runs a command that prints JSON with `--json`, and parses it.
+    fn run_json(&self, args: &[&str]) -> Result<Value> {
+        let mut full = args.to_vec();
+        full.push("--json");
+        parse_json(&self.run(&full)?)
+    }
+
+    /// `plaud recordings get <id>`, with temporary download links if `links`.
+    fn recording(&self, id: &str, links: bool) -> Result<Value> {
+        let mut args = vec!["recordings", "get", id];
+        if links {
+            args.push("--download-links");
+        }
+        self.run_json(&args)
+    }
+
+    /// The whole of the content `kind` of the recording `id`, page after page.
+    fn content(&self, id: &str, kind: ContentKind) -> Result<String> {
+        let recording = self.recording(id, false)?;
+        let content_id = content_id(&recording, kind)?;
+        let limit = match kind {
+            ContentKind::Summary => TEXT_PAGE,
+            _ => ITEMS_PAGE,
+        }
+        .to_string();
+        let mut out = String::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut args = vec![
+                "recordings",
+                "content",
+                id,
+                "--content-id",
+                &content_id,
+                "--limit",
+                &limit,
+            ];
+            if let Some(cursor) = &cursor {
+                args.extend(["--cursor", cursor]);
+            }
+            let page = self.run_json(&args)?;
+            out += &content_text(&page);
+            cursor = next_cursor(&page);
+            if cursor.is_none() {
+                return Ok(out);
+            }
         }
     }
 
@@ -135,28 +213,54 @@ impl CliBackend {
 }
 
 impl Backend for CliBackend {
-    fn list_page(&self, page: u32, page_size: u32) -> Result<Vec<FileEntry>> {
-        let page = page.to_string();
+    fn list_page(&self, cursor: Option<&str>, page_size: u32) -> Result<Page> {
         let size = page_size.to_string();
-        let out = self.run(&["files", "--page", &page, "--page-size", &size])?;
-        Ok(parse_files_table(&out))
+        if !self.has_recordings() {
+            // The old CLI counts pages from 1.
+            let page: u32 = cursor.and_then(|c| c.parse().ok()).unwrap_or(1);
+            let page_text = page.to_string();
+            let args = ["files", "--page", &page_text, "--page-size", &size];
+            let entries = parse_files_table(&self.run(&args)?);
+            let next = (entries.len() >= page_size as usize).then(|| (page + 1).to_string());
+            return Ok(Page { entries, next });
+        }
+        let mut args = vec!["recordings", "list", "--limit", &size];
+        if let Some(cursor) = cursor {
+            args.extend(["--cursor", cursor]);
+        }
+        parse_recordings_page(&self.run_json(&args)?)
     }
 
     fn details(&self, id: &str) -> Result<FileDetails> {
-        parse_details(&self.run(&["file", id])?)
+        if !self.has_recordings() {
+            return parse_details(&self.run(&["file", id])?);
+        }
+        parse_recording(&self.recording(id, false)?)
     }
 
     fn summary(&self, id: &str) -> Result<String> {
-        self.run_to_string(&["summary", id])
+        if !self.has_recordings() {
+            return self.run_to_string(&["summary", id]);
+        }
+        self.content(id, ContentKind::Summary)
     }
 
     fn transcript(&self, id: &str) -> Result<String> {
-        self.run_to_string(&["transcript", id])
+        if !self.has_recordings() {
+            return self.run_to_string(&["transcript", id]);
+        }
+        self.content(id, ContentKind::Transcript)
     }
 
     fn download_audio(&self, id: &str, dest_stem: &Path) -> Result<PathBuf> {
-        let url = parse_audio_url(&self.run(&["audio", id])?)?;
-        let dest = dest_stem.with_extension(url_extension(&url).unwrap_or("ogg"));
+        let (url, extension) = if self.has_recordings() {
+            audio_link(&self.recording(id, true)?)?
+        } else {
+            let url = parse_audio_url(&self.run(&["audio", id])?)?;
+            let extension = url_extension(&url).unwrap_or("ogg").to_owned();
+            (url, extension)
+        };
+        let dest = dest_stem.with_extension(extension);
         download_url(&url, &dest)?;
         Ok(dest)
     }
@@ -295,6 +399,192 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+/// The JSON printed by a `--json` command (some CLIs print a line before it).
+fn parse_json(out: &str) -> Result<Value> {
+    let start = out.find('{').ok_or("the plaud CLI printed no JSON")?;
+    serde_json::from_str(&out[start..]).map_err(|e| format!("unexpected plaud CLI output: {e}"))
+}
+
+/// The cursor of the next page of a listing or content, if there is one.
+fn next_cursor(page: &Value) -> Option<String> {
+    let complete = page["complete"]
+        .as_bool()
+        .or(page["coverage"]["complete"].as_bool());
+    page["next_cursor"]
+        .as_str()
+        .or(page["next"]["cursor"].as_str())
+        .filter(|c| !c.is_empty() && complete != Some(true))
+        .map(str::to_owned)
+}
+
+/// Parses `plaud recordings list --json`.
+pub fn parse_recordings_page(page: &Value) -> Result<Page> {
+    let recordings = page["recordings"]
+        .as_array()
+        .ok_or("unexpected plaud CLI output: no recordings")?;
+    let entries = recordings
+        .iter()
+        .filter_map(|r| {
+            let start = r["start_at_ms"].as_i64().or(r["created_at_ms"].as_i64());
+            Some(FileEntry {
+                id: r["file_id"].as_str()?.to_owned(),
+                name: r["name"].as_str().unwrap_or_default().to_owned(),
+                date: start
+                    .map(|ms| iso_from_ms(ms)[..10].to_owned())
+                    .unwrap_or_default(),
+                duration: r["duration_ms"]
+                    .as_i64()
+                    .map(format_duration)
+                    .unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(Page {
+        entries,
+        next: next_cursor(page),
+    })
+}
+
+/// The content of `kind` in the inventory of `plaud recordings get --json`, if available.
+fn find_content(recording: &Value, kind: ContentKind) -> Option<&Value> {
+    let types: &[&str] = match kind {
+        ContentKind::Audio => &["AUDIO"],
+        ContentKind::Summary => &["SUMMARY"],
+        ContentKind::Transcript => &["TRANSCRIPT", "POLISHED_TRANSCRIPT"],
+    };
+    let contents = recording["contents"].as_array()?;
+    types.iter().find_map(|t| {
+        contents.iter().find(|c| {
+            c["content_type"] == *t
+                // Audio is not readable as content, only downloadable.
+                && (kind == ContentKind::Audio || c["availability"] == "available")
+        })
+    })
+}
+
+fn content_id(recording: &Value, kind: ContentKind) -> Result<String> {
+    find_content(recording, kind)
+        .and_then(|c| c["content_id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("no {kind} for this recording"))
+}
+
+/// Parses `plaud recordings get --json`.
+pub fn parse_recording(recording: &Value) -> Result<FileDetails> {
+    let meta = &recording["metadata"];
+    let id = meta["file_id"]
+        .as_str()
+        .ok_or("unexpected plaud CLI output: no file id")?;
+    let time = |key: &str| meta[key].as_i64().map(iso_from_ms).unwrap_or_default();
+    let start_at = Some(time("start_at_ms"))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| time("created_at_ms"));
+    Ok(FileDetails {
+        id: id.to_owned(),
+        name: meta["name"].as_str().unwrap_or_default().to_owned(),
+        created_at: time("created_at_ms"),
+        start_at,
+        duration: meta["duration_ms"]
+            .as_i64()
+            .map(format_duration)
+            .unwrap_or_default(),
+        serial_number: String::new(),
+        audio: find_content(recording, ContentKind::Audio).is_some(),
+        transcript: find_content(recording, ContentKind::Transcript).is_some(),
+        summary: find_content(recording, ContentKind::Summary).is_some(),
+    })
+}
+
+/// The download link of the audio in `plaud recordings get --download-links --json`, and
+/// the file extension for it.
+pub fn audio_link(recording: &Value) -> Result<(String, String)> {
+    let audio = find_content(recording, ContentKind::Audio).ok_or("no audio for this recording")?;
+    let url = audio["download_url"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .ok_or("no download link for the audio (the login may lack the file-audio permission)")?;
+    let extension = match audio["mime_type"].as_str() {
+        Some(mime) if mime.starts_with("audio/") => match &mime["audio/".len()..] {
+            "mpeg" => "mp3",
+            "mp4" | "x-m4a" => "m4a",
+            other => other,
+        },
+        _ => url_extension(url).unwrap_or("ogg"),
+    };
+    Ok((url.to_owned(), extension.to_owned()))
+}
+
+/// The text of a page of `plaud recordings content --json`: text as is, transcript items
+/// as `[mm:ss - mm:ss] Speaker: text` lines.
+pub fn content_text(page: &Value) -> String {
+    if let Some(text) = page["text"].as_str() {
+        return text.to_owned();
+    }
+    let items = page["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    items
+        .iter()
+        .map(|item| {
+            let time = |key: &str| item[key].as_i64().map(clock).unwrap_or_default();
+            let speaker = item["speaker"]
+                .as_str()
+                .or(item["original_speaker"].as_str())
+                .unwrap_or_default();
+            let text = item["content"].as_str().unwrap_or_default();
+            format!(
+                "[{} - {}] {speaker}: {text}\n",
+                time("start_time"),
+                time("end_time")
+            )
+        })
+        .collect()
+}
+
+/// `62_000` ms → `01:02`; `3_723_000` → `1:02:03`.
+fn clock(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// `3_479_780` ms → `57m59s` (like the old CLI, seconds are not rounded up);
+/// `3_723_000` → `1h02m03s`.
+pub fn format_duration(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    match (h, m) {
+        (0, 0) => format!("{s}s"),
+        (0, _) => format!("{m}m{s:02}s"),
+        _ => format!("{h}h{m:02}m{s:02}s"),
+    }
+}
+
+/// Unix milliseconds → `2026-12-10T13:06:22.000Z`.
+pub fn iso_from_ms(ms: i64) -> String {
+    let (days, ms_of_day) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let s = ms_of_day / 1000;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        ms_of_day % 1000
+    )
 }
 
 /// Parses the table printed by `plaud files`.
@@ -507,6 +797,154 @@ Page 1
         executable(&bin.join("node"), "#!/bin/sh\necho \"id: f_$3\"\n");
         let details = CliBackend::new(bin.join("plaud")).details("x").unwrap();
         assert_eq!(details.id, "f_x");
+    }
+
+    #[test]
+    fn formats_times_and_durations() {
+        assert_eq!(iso_from_ms(1_797_325_441_000), "2026-12-15T09:04:01.000Z");
+        assert_eq!(iso_from_ms(951_782_400_123), "2000-02-29T00:00:00.123Z");
+        assert_eq!(iso_from_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_duration(3_479_780), "57m59s");
+        assert_eq!(format_duration(3_723_000), "1h02m03s");
+        assert_eq!(format_duration(45_900), "45s");
+        assert_eq!(clock(62_000), "01:02");
+        assert_eq!(clock(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn parses_recordings() {
+        let page = serde_json::json!({
+            "recordings": [
+                {"file_id": "f_1", "name": "Weekly sync", "created_at_ms": 1_797_325_441_000_i64,
+                 "duration_ms": 1_850_780},
+                {"file_id": "f_2", "name": "Old", "created_at_ms": 951_782_400_123_i64,
+                 "duration_ms": 45_000}],
+            "next_cursor": "abc",
+            "coverage": {"complete": false}});
+        let parsed = parse_recordings_page(&page).unwrap();
+        assert_eq!(parsed.next.as_deref(), Some("abc"));
+        assert_eq!(
+            parsed.entries[0],
+            FileEntry {
+                id: "f_1".into(),
+                name: "Weekly sync".into(),
+                date: "2026-12-15".into(),
+                duration: "30m50s".into(),
+            }
+        );
+        let last = serde_json::json!({"recordings": [], "coverage": {"complete": true}});
+        assert_eq!(parse_recordings_page(&last).unwrap(), Page::default());
+        assert!(parse_recordings_page(&serde_json::json!({})).is_err());
+    }
+
+    fn recording_json() -> Value {
+        serde_json::json!({
+            "metadata": {"file_id": "f_1", "name": "Weekly sync",
+                "created_at_ms": 1_797_325_441_000_i64, "start_at_ms": 1_797_325_441_000_i64,
+                "duration_ms": 1_850_780},
+            "contents": [
+                {"content_type": "AUDIO", "content_id": "c_a", "mime_type": "audio/ogg",
+                 "availability": "unsupported",
+                 "download_url": "https://example.com/a?sig=1"},
+                {"content_type": "TRANSCRIPT", "content_id": "c_t", "availability": "available"},
+                {"content_type": "SUMMARY", "content_id": "c_s", "availability": "processing"}]})
+    }
+
+    #[test]
+    fn parses_a_recording() {
+        let details = parse_recording(&recording_json()).unwrap();
+        assert_eq!(details.id, "f_1");
+        assert_eq!(details.start_at, "2026-12-15T09:04:01.000Z");
+        assert_eq!(details.duration, "30m50s");
+        assert!(details.audio && details.transcript && !details.summary);
+        assert_eq!(
+            content_id(&recording_json(), ContentKind::Transcript).unwrap(),
+            "c_t"
+        );
+        assert_eq!(
+            content_id(&recording_json(), ContentKind::Summary).unwrap_err(),
+            "no summary for this recording"
+        );
+        assert_eq!(
+            audio_link(&recording_json()).unwrap(),
+            ("https://example.com/a?sig=1".to_owned(), "ogg".to_owned())
+        );
+    }
+
+    #[test]
+    fn reads_content_pages() {
+        let text = serde_json::json!({"text": "# Sum", "next_cursor": "k", "complete": false});
+        assert_eq!(content_text(&text), "# Sum");
+        assert_eq!(next_cursor(&text).as_deref(), Some("k"));
+        let items = serde_json::json!({"complete": true, "next_cursor": "ignored", "items": [
+            {"start_time": 2230, "end_time": 62_590, "content": "Alors.", "speaker": "Ana",
+             "original_speaker": "Speaker 1"},
+            {"start_time": 3_723_000, "end_time": 3_724_000, "content": "Bye.",
+             "original_speaker": "Speaker 2"}]});
+        assert_eq!(
+            content_text(&items),
+            "[00:02 - 01:02] Ana: Alors.\n[1:02:03 - 1:02:04] Speaker 2: Bye.\n"
+        );
+        assert_eq!(next_cursor(&items), None);
+    }
+
+    #[test]
+    fn uses_the_recordings_commands_when_the_cli_has_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let get = tmp.path().join("get.json");
+        std::fs::write(
+            &get,
+            recording_json()
+                .to_string()
+                .replace("processing", "available"),
+        )
+        .unwrap();
+        let script = format!(
+            r##"#!/bin/sh
+case "$*" in
+  "recordings list --help") echo "  --cursor <cursor>  Continue" ;;
+  "recordings list --limit 100 --json") echo '{{"recordings": [{{"file_id": "f_1"}}], "next_cursor": "p2"}}' ;;
+  "recordings list --limit 100 --cursor p2 --json") echo '{{"recordings": [], "coverage": {{"complete": true}}}}' ;;
+  "recordings get f_1 --json") echo "- Loading"; cat {get} ;;
+  "recordings content f_1 --content-id c_s --limit 16000 --json") echo '{{"text": "# Sum", "next_cursor": "k"}}' ;;
+  "recordings content f_1 --content-id c_s --limit 16000 --cursor k --json") echo '{{"text": "mary", "complete": true}}' ;;
+  *) echo "✗ [UNSUPPORTED] $* is not available" >&2; exit 1 ;;
+esac
+"##,
+            get = get.display()
+        );
+        executable(&tmp.path().join("plaud"), &script);
+        let cli = CliBackend::new(tmp.path().join("plaud"));
+        let first = cli.list_page(None, PAGE_SIZE).unwrap();
+        assert_eq!(first.entries[0].id, "f_1");
+        assert_eq!(first.next.as_deref(), Some("p2"));
+        assert_eq!(
+            cli.list_page(Some("p2"), PAGE_SIZE).unwrap(),
+            Page::default()
+        );
+        assert!(cli.details("f_1").unwrap().summary);
+        assert_eq!(cli.summary("f_1").unwrap(), "# Summary");
+        assert_eq!(
+            cli.transcript("f_1").unwrap_err(),
+            "[UNSUPPORTED] recordings content f_1 --content-id c_t --limit 500 --json is not available"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_old_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+case "$*" in
+  "files --page 1 --page-size 100") printf '%s
+' "ID  Name  Date  Duration" "──" "f_9 Old one 2026-01-02 3m00s" ;;
+  *) echo "error: unknown command '$1'" >&2; exit 1 ;;
+esac
+"#;
+        executable(&tmp.path().join("plaud"), script);
+        let cli = CliBackend::new(tmp.path().join("plaud"));
+        let page = cli.list_page(None, PAGE_SIZE).unwrap();
+        assert_eq!(page.entries[0].name, "Old one");
+        assert_eq!(page.next, None);
     }
 
     #[test]

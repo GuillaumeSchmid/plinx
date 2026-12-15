@@ -10,7 +10,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use plinx::PlinxApp;
 use plinx::acp::{Assistant, Event, Sandbox, Session, SessionConfig};
 use plinx::app::{Entry, Loadable};
-use plinx::plaud::{Backend, ContentKind, FileDetails, FileEntry, Result};
+use plinx::plaud::{Backend, ContentKind, FileDetails, FileEntry, Page, Result};
 use tempfile::TempDir;
 
 struct Recording {
@@ -64,24 +64,31 @@ impl MockBackend {
 }
 
 impl Backend for MockBackend {
-    fn list_page(&self, page: u32, page_size: u32) -> Result<Vec<FileEntry>> {
-        self.calls.lock().unwrap().push(format!("files {page}"));
+    fn list_page(&self, cursor: Option<&str>, page_size: u32) -> Result<Page> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("files {}", cursor.unwrap_or("-")));
         if let Some(e) = &self.list_error {
             return Err(e.clone());
         }
-        let skip = ((page - 1) * page_size) as usize;
-        Ok(self
+        // The cursor is the number of recordings listed so far.
+        let skip: usize = cursor.map_or(0, |c| c.parse().unwrap());
+        let entries: Vec<FileEntry> = self
             .recordings
             .iter()
             .skip(skip)
             .take(page_size as usize)
             .map(|r| FileEntry {
                 id: r.id.into(),
-                name: r.name.chars().take(10).collect(), // the CLI truncates names
+                name: r.name.chars().take(10).collect(), // listings may truncate names
                 date: r.start_at[..10].into(),
                 duration: "10m00s".into(),
             })
-            .collect())
+            .collect();
+        let listed = skip + entries.len();
+        let next = (listed < self.recordings.len()).then(|| listed.to_string());
+        Ok(Page { entries, next })
     }
 
     fn details(&self, id: &str) -> Result<FileDetails> {
