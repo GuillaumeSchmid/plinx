@@ -2,26 +2,32 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use egui::{
-    Align, CentralPanel, ComboBox, Context, Id, Key, KeyboardShortcut, Layout, MenuBar, Modal,
-    Modifiers, Panel, RichText, ScrollArea, TextEdit, Ui, ViewportCommand,
+    Align, CentralPanel, CollapsingHeader, ComboBox, Context, Id, Key, KeyboardShortcut, Layout,
+    MenuBar, Modal, Modifiers, Panel, RichText, ScrollArea, TextEdit, Ui, ViewportCommand,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
-use crate::config::Config;
+use crate::acp::{Assistant, Event, Sandbox, Task};
+use crate::config::{Config, expand_home};
 use crate::library::{
-    AUDIO_STEM, Library, NoteMeta, SUMMARY_FILE, TRANSCRIPT_FILE, display_folder, parse_folder,
-    write_id_if_missing, write_meta_if_missing,
+    AUDIO_STEM, Library, NoteMeta, ORIGINAL_SUMMARY_FILE, PROJECTS_DIR, REVIEW_FILE, SUMMARY_FILE,
+    TRANSCRIPT_FILE, display_folder, parse_folder, write_id_if_missing, write_meta_if_missing,
 };
 use crate::plaud::{Backend, ContentKind, FileDetails, FileEntry, PAGE_SIZE, Result};
+use crate::prompts;
 
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Makes the backend for a `plaud` executable (an empty path: the default one).
 type BackendFactory = Box<dyn Fn(&Path) -> Arc<dyn Backend>>;
+
+/// Makes the assistant for an agent command (never called with an empty one).
+type AssistantFactory = Box<dyn Fn(&str) -> Result<Arc<dyn Assistant>>>;
 
 /// Opens the parameters dialog.
 const PARAMETERS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
@@ -32,6 +38,33 @@ enum Pool {
     Background,
     Foreground,
     Sync,
+}
+
+/// One line of the conversation with Claude.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// The start of a request: what it is for, and the prompt sent.
+    Request { title: String, prompt: String },
+    /// What the agent did or said.
+    Event(Event),
+    /// The end of a request: Claude's final answer, or why it failed.
+    Done(Result<String>),
+}
+
+/// What Claude is asked to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AgentJob {
+    /// Correct the summary of the recording `id`.
+    Review { id: String },
+    /// Write the state of the projects in `notes/`.
+    Projects,
+}
+
+/// The request Claude is working on.
+struct AgentRun {
+    number: u64,
+    job: AgentJob,
+    cancel: Arc<AtomicBool>,
 }
 
 /// Where backend calls run.
@@ -137,6 +170,8 @@ struct Parameters {
     notes_root: String,
     plaud_bin: String,
     download_all_at_start: bool,
+    agent_command: String,
+    agent_model: String,
     /// Why the last OK was refused.
     error: Option<String>,
 }
@@ -165,6 +200,14 @@ enum Msg {
         dir: PathBuf,
         result: Result<PathBuf>,
     },
+    Agent {
+        run: u64,
+        event: Event,
+    },
+    AgentDone {
+        run: u64,
+        result: Result<String>,
+    },
 }
 
 pub struct PlinxApp {
@@ -177,6 +220,8 @@ pub struct PlinxApp {
     foreground: Executor,
     /// Downloads of everything not saved yet, at startup.
     sync: Executor,
+    /// Requests to Claude, one at a time.
+    agent: Executor,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 
@@ -207,6 +252,19 @@ pub struct PlinxApp {
     download_all_pending: bool,
     /// Whether the user was told that the notes folder is missing for it.
     missing_root_reported: bool,
+    /// The command that starts the ACP agent; empty for none.
+    agent_command: String,
+    /// The Claude model; empty for the agent's default.
+    agent_model: String,
+    assistant: Option<Arc<dyn Assistant>>,
+    /// Rebuilds `assistant` when the agent command changes.
+    make_assistant: Option<AssistantFactory>,
+    /// Every exchange with Claude in this session.
+    conversation: Vec<Entry>,
+    agent_run: Option<AgentRun>,
+    runs: u64,
+    /// Whether the conversation panel is open.
+    conversation_open: bool,
     /// The parameters dialog, when open.
     parameters: Option<Parameters>,
     filter: Filter,
@@ -221,12 +279,7 @@ impl PlinxApp {
     /// path when there is none), at startup and whenever the user changes it.
     pub fn new<B: Backend>(make_backend: impl Fn(&Path) -> B + 'static) -> Self {
         let backend = make_backend(Path::new(""));
-        let app = Self::with_executors(
-            backend,
-            Executor::pool(4),
-            Executor::pool(3),
-            Executor::pool(2),
-        );
+        let app = Self::with_executors(backend, false);
         let app = match Config::default_path() {
             Some(path) => app.with_config_file(path),
             None => app,
@@ -236,12 +289,7 @@ impl PlinxApp {
 
     /// An app that runs backend calls inline, during the frame (for tests).
     pub fn new_inline(backend: impl Backend) -> Self {
-        Self::with_executors(
-            backend,
-            Executor::Inline,
-            Executor::Inline,
-            Executor::Inline,
-        )
+        Self::with_executors(backend, true)
     }
 
     /// Loads settings from `path`, and saves them there when they change.
@@ -255,6 +303,11 @@ impl PlinxApp {
         if config.plaud_bin != self.plaud_bin {
             self.plaud_bin = config.plaud_bin;
             self.rebuild_backend();
+        }
+        self.agent_command = config.agent_command;
+        self.agent_model = config.agent_model;
+        if self.make_assistant.is_some() {
+            self.assistant = self.build_assistant(&self.agent_command).unwrap_or(None);
         }
         self
     }
@@ -285,6 +338,34 @@ impl PlinxApp {
         }
     }
 
+    /// Builds the assistant with `make_assistant` from the agent command setting, now and
+    /// whenever it changes.
+    pub fn with_assistant_factory<A: Assistant>(
+        mut self,
+        make_assistant: impl Fn(&str) -> Result<A> + 'static,
+    ) -> Self {
+        self.make_assistant = Some(Box::new(move |command| {
+            Ok(Arc::new(make_assistant(command)?) as Arc<dyn Assistant>)
+        }));
+        self.assistant = self.build_assistant(&self.agent_command).unwrap_or(None);
+        self
+    }
+
+    /// Uses `assistant` for Claude, whatever the agent command (for tests).
+    pub fn with_assistant(mut self, assistant: impl Assistant) -> Self {
+        self.assistant = Some(Arc::new(assistant));
+        self
+    }
+
+    /// The assistant for `command`: none when it is empty.
+    fn build_assistant(&self, command: &str) -> Result<Option<Arc<dyn Assistant>>> {
+        match &self.make_assistant {
+            _ if command.trim().is_empty() => Ok(None),
+            Some(make) => make(command.trim()).map(Some),
+            None => Ok(self.assistant.clone()),
+        }
+    }
+
     /// Whether to download everything not saved yet once the recordings are listed (not
     /// saved; the config file's setting otherwise).
     pub fn with_download_all_at_start(mut self, on: bool) -> Self {
@@ -293,19 +374,24 @@ impl PlinxApp {
         self
     }
 
-    pub fn with_executors(
-        backend: impl Backend,
-        background: Executor,
-        foreground: Executor,
-        sync: Executor,
-    ) -> Self {
+    /// An app with `backend`, whose jobs run on worker threads, or during the frame when
+    /// `inline` (for tests).
+    fn with_executors(backend: impl Backend, inline: bool) -> Self {
+        let pool = |workers| {
+            if inline {
+                Executor::Inline
+            } else {
+                Executor::pool(workers)
+            }
+        };
         let (tx, rx) = channel();
         Self {
             backend: Arc::new(backend),
             make_backend: None,
-            background,
-            foreground,
-            sync,
+            background: pool(4),
+            foreground: pool(3),
+            sync: pool(2),
+            agent: pool(1),
             tx,
             rx,
             started: false,
@@ -325,6 +411,14 @@ impl PlinxApp {
             download_all_at_start: false,
             download_all_pending: false,
             missing_root_reported: false,
+            agent_command: Config::default().agent_command,
+            agent_model: Config::default().agent_model,
+            assistant: None,
+            make_assistant: None,
+            conversation: Vec::new(),
+            agent_run: None,
+            runs: 0,
+            conversation_open: false,
             parameters: None,
             filter: Filter::All,
             new_folder_input: String::new(),
@@ -352,6 +446,21 @@ impl PlinxApp {
     /// The `plaud` executable setting; empty for the default one.
     pub fn plaud_bin(&self) -> &Path {
         &self.plaud_bin
+    }
+
+    /// The agent command setting; empty for none.
+    pub fn agent_command(&self) -> &str {
+        &self.agent_command
+    }
+
+    /// Every exchange with Claude in this session.
+    pub fn conversation(&self) -> &[Entry] {
+        &self.conversation
+    }
+
+    /// Whether Claude is working on a request.
+    pub fn agent_busy(&self) -> bool {
+        self.agent_run.is_some()
     }
 
     /// Switches to another notes root, reads it and saves the setting.
@@ -390,37 +499,54 @@ impl PlinxApp {
             notes_root: self.library.root().display().to_string(),
             plaud_bin: self.plaud_bin.display().to_string(),
             download_all_at_start: self.download_all_at_start,
+            agent_command: self.agent_command.clone(),
+            agent_model: self.agent_model.clone(),
             error: None,
         });
     }
 
     /// Applies what was typed in the parameters dialog.
-    fn apply_parameters(
-        &mut self,
-        notes_root: &str,
-        plaud_bin: &str,
-        download_all_at_start: bool,
-    ) -> Result<()> {
-        let root = expand_home(notes_root.trim());
+    fn apply_parameters(&mut self, params: &Parameters) -> Result<()> {
+        let root = expand_home(params.notes_root.trim());
         if root.as_os_str().is_empty() {
             return Err("choose a notes folder".to_owned());
         }
-        let program = expand_home(plaud_bin.trim());
+        let program = expand_home(params.plaud_bin.trim());
         // A bare name is looked up on PATH; a path must lead to the executable.
         if program.components().count() > 1 && !program.is_file() {
             return Err(format!("{} is not a file", program.display()));
         }
+        let agent_command = params.agent_command.trim();
+        let assistant = if agent_command == self.agent_command {
+            None
+        } else {
+            Some(
+                self.build_assistant(agent_command)
+                    .map_err(|e| format!("Claude agent: {e}"))?,
+            )
+        };
         if root != self.library.root() {
             self.set_notes_root(root);
         }
         if program != self.plaud_bin {
             self.set_plaud_bin(program);
         }
+        let download_all_at_start = params.download_all_at_start;
         if download_all_at_start != self.download_all_at_start {
             self.download_all_at_start = download_all_at_start;
             if !download_all_at_start {
                 self.download_all_pending = false;
             }
+            self.save_config();
+        }
+        if let Some(assistant) = assistant {
+            self.assistant = assistant;
+            agent_command.clone_into(&mut self.agent_command);
+            self.save_config();
+        }
+        let agent_model = params.agent_model.trim();
+        if agent_model != self.agent_model {
+            agent_model.clone_into(&mut self.agent_model);
             self.save_config();
         }
         Ok(())
@@ -435,6 +561,8 @@ impl PlinxApp {
             target_folder: self.target_folder.clone(),
             plaud_bin: self.plaud_bin.clone(),
             download_all_at_start: self.download_all_at_start,
+            agent_command: self.agent_command.clone(),
+            agent_model: self.agent_model.clone(),
         };
         if let Err(e) = config.save(path) {
             self.notice = Some(Err(e));
@@ -473,6 +601,14 @@ impl PlinxApp {
                 .any(|&k| self.downloads.get(&(id.clone(), k)) == Some(&Loadable::Loading));
             if busy {
                 errors.push("a download is still running".to_owned());
+                continue;
+            }
+            if self
+                .agent_run
+                .as_ref()
+                .is_some_and(|r| r.job == AgentJob::Review { id: id.clone() })
+            {
+                errors.push("Claude is still checking it".to_owned());
                 continue;
             }
             match self.library.move_note(id, &to) {
@@ -529,16 +665,31 @@ impl PlinxApp {
         if self.contents.contains_key(&key) {
             return;
         }
+        // The saved file when there is one: it may have been corrected by Claude.
+        let local = self.saved_file(id, kind);
         self.contents.insert(key, Loadable::Loading);
         let id = id.to_owned();
         self.spawn(ctx, Pool::Foreground, move |b| {
-            let result = match kind {
-                ContentKind::Summary => b.summary(&id),
-                ContentKind::Transcript => b.transcript(&id),
-                ContentKind::Audio => Err("audio cannot be displayed".to_owned()),
+            let result = match (local, kind) {
+                (Some(path), _) => std::fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display())),
+                (None, ContentKind::Summary) => b.summary(&id),
+                (None, ContentKind::Transcript) => b.transcript(&id),
+                (None, ContentKind::Audio) => Err("audio cannot be displayed".to_owned()),
             };
             Msg::Content { id, kind, result }
         });
+    }
+
+    /// The file where the note of `id` keeps `kind`, if it is saved there.
+    fn saved_file(&self, id: &str, kind: ContentKind) -> Option<PathBuf> {
+        let note = self.library.note(id).filter(|n| n.saved.contains(&kind))?;
+        let file = match kind {
+            ContentKind::Summary => SUMMARY_FILE,
+            ContentKind::Transcript => TRANSCRIPT_FILE,
+            ContentKind::Audio => return None,
+        };
+        Some(self.library.root().join(&note.dir).join(file))
     }
 
     /// Downloads one piece of content of one recording into its note: the existing one,
@@ -573,8 +724,11 @@ impl PlinxApp {
             start_at: details.map(|d| d.start_at.clone()).unwrap_or_default(),
             duration: details.map(|d| d.duration.clone()).unwrap_or_default(),
         };
+        // What was fetched from Plaud to be shown, unless it was read from the note.
         let cached = match self.contents.get(&key) {
-            Some(Loadable::Ready(text)) => Some(text.clone()),
+            Some(Loadable::Ready(text)) if self.saved_file(id, kind).is_none() => {
+                Some(text.clone())
+            }
             _ => None,
         };
         self.downloads.insert(key, Loadable::Loading);
@@ -651,7 +805,210 @@ impl PlinxApp {
                     }
                     self.downloads.insert((id, kind), result.into());
                 }
+                Msg::Agent { run, event } if self.is_current_run(run) => self.add_event(event),
+                Msg::AgentDone { run, result } if self.is_current_run(run) => {
+                    self.agent_done(result);
+                }
+                Msg::Agent { .. } | Msg::AgentDone { .. } => {} // from a request given up
             }
+        }
+    }
+
+    fn is_current_run(&self, run: u64) -> bool {
+        self.agent_run.as_ref().is_some_and(|r| r.number == run)
+    }
+
+    /// Adds an event to the conversation: text follows the text before it, and a tool call
+    /// update replaces the line of that tool call.
+    fn add_event(&mut self, event: Event) {
+        let last = self.conversation.last_mut();
+        match (last, event) {
+            (Some(Entry::Event(Event::Text(text))), Event::Text(more))
+            | (Some(Entry::Event(Event::Thought(text))), Event::Thought(more)) => {
+                text.push_str(&more);
+            }
+            (
+                _,
+                Event::Tool {
+                    id,
+                    title,
+                    kind,
+                    status,
+                },
+            ) => {
+                let same_call = self.conversation.iter_mut().rev().find_map(|e| match e {
+                    Entry::Event(Event::Tool { id: other, .. }) if *other == id => Some(e),
+                    _ => None,
+                });
+                let entry = Entry::Event(Event::Tool {
+                    id,
+                    title,
+                    kind,
+                    status,
+                });
+                match same_call {
+                    Some(line) => *line = entry,
+                    None => self.conversation.push(entry),
+                }
+            }
+            (_, event) => self.conversation.push(Entry::Event(event)),
+        }
+    }
+
+    fn agent_done(&mut self, result: Result<String>) {
+        let Some(run) = self.agent_run.take() else {
+            return;
+        };
+        self.notice = Some(match (&run.job, &result) {
+            (_, Err(e)) => Err(format!("Claude: {e}")),
+            (AgentJob::Review { id }, Ok(_)) => {
+                // Shown again from the corrected file.
+                self.contents.remove(&(id.clone(), ContentKind::Summary));
+                let name = self.recording_name(id);
+                Ok(format!("Claude checked the summary of “{name}”"))
+            }
+            (AgentJob::Projects, Ok(_)) => Ok(format!(
+                "Claude updated the project notes in {}",
+                self.library.root().join(PROJECTS_DIR).display()
+            )),
+        });
+        self.conversation.push(Entry::Done(result));
+    }
+
+    fn recording_name(&self, id: &str) -> String {
+        self.files
+            .iter()
+            .find(|r| r.entry.id == id)
+            .map_or(id, FileRow::name)
+            .to_owned()
+    }
+
+    /// Whether Claude can check the summary of `id`: the reason it cannot, if not.
+    fn review_blocker(&self, id: &str) -> Option<&'static str> {
+        if self.assistant.is_none() {
+            Some("Set the Claude agent in File > Parameters… first")
+        } else if self.agent_run.is_some() {
+            Some("Claude is busy with another request")
+        } else if self
+            .library
+            .note(id)
+            .is_none_or(|n| !n.saved.contains(&ContentKind::Summary))
+        {
+            Some("Download the summary first")
+        } else {
+            None
+        }
+    }
+
+    /// Asks Claude to correct the summary of the recording `id`, using the other notes.
+    pub fn check_summary(&mut self, ctx: &Context, id: &str) {
+        if let Some(why) = self.review_blocker(id) {
+            self.notice = Some(Err(why.to_owned()));
+            return;
+        }
+        let root = self.library.root().to_owned();
+        let note_dir = self.library.note(id).expect("checked above").dir.clone();
+        let dir = root.join(&note_dir);
+        // Keep what Plaud made, once.
+        let original = dir.join(ORIGINAL_SUMMARY_FILE);
+        if !original.exists()
+            && let Err(e) = std::fs::copy(dir.join(SUMMARY_FILE), &original)
+        {
+            self.notice = Some(Err(format!("cannot keep the original summary: {e}")));
+            return;
+        }
+        let name = self.recording_name(id);
+        let sandbox = Sandbox::new(&root, &[&note_dir.join(SUMMARY_FILE)]);
+        let prompt = prompts::review_summary(sandbox.root(), &note_dir, &name);
+        let title = format!("Check the summary of “{name}”");
+        let job = AgentJob::Review { id: id.to_owned() };
+        self.start_agent(
+            ctx,
+            job,
+            title,
+            prompt,
+            sandbox,
+            Some(dir.join(REVIEW_FILE)),
+        );
+    }
+
+    /// Asks Claude to write the state of every project into `notes/`, one file per subject.
+    pub fn update_projects(&mut self, ctx: &Context) {
+        let root = self.library.root().to_owned();
+        let blocker = if self.assistant.is_none() {
+            Some("Set the Claude agent in File > Parameters… first".to_owned())
+        } else if self.agent_run.is_some() {
+            Some("Claude is busy with another request".to_owned())
+        } else if !root.is_dir() {
+            Some(format!("{} does not exist", root.display()))
+        } else {
+            None
+        };
+        if let Some(why) = blocker {
+            self.notice = Some(Err(why));
+            return;
+        }
+        let sandbox = Sandbox::new(&root, &[Path::new(PROJECTS_DIR)]);
+        let prompt = prompts::update_projects(sandbox.root());
+        let title = "Update the project notes".to_owned();
+        self.start_agent(ctx, AgentJob::Projects, title, prompt, sandbox, None);
+    }
+
+    /// Runs a request on the agent executor; its answer is saved to `answer_file` if given.
+    fn start_agent(
+        &mut self,
+        ctx: &Context,
+        job: AgentJob,
+        title: String,
+        prompt: String,
+        sandbox: Sandbox,
+        answer_file: Option<PathBuf>,
+    ) {
+        let Some(assistant) = self.assistant.clone() else {
+            return;
+        };
+        self.runs += 1;
+        let run = self.runs;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.agent_run = Some(AgentRun {
+            number: run,
+            job,
+            cancel: Arc::clone(&cancel),
+        });
+        self.conversation.push(Entry::Request {
+            title,
+            prompt: prompt.clone(),
+        });
+        self.conversation_open = true;
+        let model = Some(self.agent_model.clone()).filter(|m| !m.is_empty());
+        let task = Task {
+            prompt,
+            sandbox,
+            model,
+            cancel,
+        };
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        self.agent.spawn(Box::new(move || {
+            let mut on_event = |event| {
+                let _ = tx.send(Msg::Agent { run, event });
+                ctx.request_repaint();
+            };
+            let result = assistant.run(&task, &mut on_event).and_then(|answer| {
+                if let Some(path) = answer_file {
+                    std::fs::write(&path, format!("{answer}\n"))
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                }
+                Ok(answer)
+            });
+            let _ = tx.send(Msg::AgentDone { run, result });
+            ctx.request_repaint();
+        }));
+    }
+
+    /// Asks Claude to stop.
+    pub fn cancel_agent(&mut self) {
+        if let Some(run) = &self.agent_run {
+            run.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -741,6 +1098,12 @@ impl PlinxApp {
             .default_size(480.0)
             .min_size(280.0)
             .show(ui, |ui| self.file_list(ui));
+        let mut open = self.conversation_open;
+        Panel::right("conversation")
+            .default_size(440.0)
+            .min_size(260.0)
+            .show_collapsible(ui, &mut open, |ui| self.conversation_view(ui));
+        self.conversation_open = open;
         CentralPanel::default().show(ui, |ui| self.detail_view(ui));
         self.parameters_dialog(&ctx);
     }
@@ -763,7 +1126,147 @@ impl PlinxApp {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                 }
             });
+            ui.menu_button("Claude", |ui| {
+                let ctx = ui.ctx().clone();
+                let current = self.current.clone().unwrap_or_default();
+                let blocker = self
+                    .current
+                    .as_ref()
+                    .map_or(Some("Select a recording first"), |id| {
+                        self.review_blocker(id)
+                    });
+                let check = ui
+                    .add_enabled(
+                        blocker.is_none(),
+                        egui::Button::new("Check the summary of the selected recording"),
+                    )
+                    .on_disabled_hover_text(blocker.unwrap_or_default());
+                if check.clicked() {
+                    self.check_summary(&ctx, &current);
+                }
+                let idle = self.assistant.is_some() && self.agent_run.is_none();
+                let projects_label = format!("Update the project notes in {PROJECTS_DIR}/");
+                if ui
+                    .add_enabled(idle, egui::Button::new(projects_label))
+                    .clicked()
+                {
+                    self.update_projects(&ctx);
+                }
+                ui.separator();
+                ui.checkbox(&mut self.conversation_open, "Show the conversation");
+            });
         });
+    }
+
+    /// The conversation with Claude: every request, with what Claude did and said.
+    fn conversation_view(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.heading("Claude");
+            if self.agent_run.is_some() {
+                ui.spinner();
+                ui.label("Working…");
+                if ui.button("Cancel").clicked() {
+                    self.cancel_agent();
+                }
+            } else if !self.conversation.is_empty() && ui.button("Clear").clicked() {
+                self.conversation.clear();
+            }
+        });
+        ui.separator();
+        if self.assistant.is_none() {
+            ui.label("No Claude agent: set one in File > Parameters….");
+        } else if self.conversation.is_empty() {
+            ui.label("Use the Claude menu, or “Check summary with Claude” on a saved note.");
+        }
+        let root = self.library.root().to_owned();
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let show_path = |path: &Path| {
+            path.strip_prefix(&canonical)
+                .or_else(|_| path.strip_prefix(&root))
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        let error = ui.visuals().error_fg_color;
+        ScrollArea::vertical()
+            .id_salt("conversation")
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for (i, entry) in self.conversation.iter().enumerate() {
+                    match entry {
+                        Entry::Request { title, prompt } => {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            ui.label(RichText::new(title).strong());
+                            CollapsingHeader::new("Prompt sent to Claude")
+                                .id_salt(("prompt", i))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(prompt).small().weak());
+                                });
+                        }
+                        Entry::Event(event) => match event {
+                            Event::Info(text) => {
+                                ui.label(RichText::new(text).small().weak());
+                            }
+                            Event::Text(text) => {
+                                CommonMarkViewer::new().show(ui, &mut self.md_cache, text);
+                            }
+                            Event::Thought(text) => {
+                                ui.label(RichText::new(text).italics().weak());
+                            }
+                            Event::Plan(lines) => {
+                                ui.label(RichText::new(lines.join("\n")).small());
+                            }
+                            Event::Tool {
+                                title,
+                                kind,
+                                status,
+                                ..
+                            } => {
+                                let kind = if kind.is_empty() { "tool" } else { kind };
+                                ui.label(
+                                    RichText::new(format!("{kind}: {title} ({status})"))
+                                        .small()
+                                        .monospace(),
+                                );
+                            }
+                            Event::Read(path) => {
+                                ui.label(
+                                    RichText::new(format!("read {}", show_path(path)))
+                                        .small()
+                                        .weak(),
+                                );
+                            }
+                            Event::Wrote(path) => {
+                                ui.label(
+                                    RichText::new(format!("wrote {}", show_path(path)))
+                                        .small()
+                                        .strong(),
+                                );
+                            }
+                            Event::Allowed(what) => {
+                                ui.label(RichText::new(format!("allowed: {what}")).small());
+                            }
+                            Event::Refused(what) => {
+                                ui.colored_label(
+                                    error,
+                                    RichText::new(format!("refused: {what}")).small(),
+                                );
+                            }
+                        },
+                        Entry::Done(Ok(_)) => {
+                            ui.label(RichText::new("Done.").strong());
+                        }
+                        Entry::Done(Err(e)) => {
+                            ui.colored_label(error, format!("Failed: {e}"));
+                        }
+                    }
+                }
+            });
     }
 
     fn parameters_dialog(&mut self, ctx: &Context) {
@@ -800,6 +1303,22 @@ impl PlinxApp {
                             "automatic",
                             "Path of the `plaud` command line tool. Empty: $PLAUD_BIN, \
                              else `plaud` on PATH, else the newest one installed with nvm.",
+                        ),
+                        (
+                            "Claude agent (ACP):",
+                            &mut params.agent_command,
+                            "none",
+                            "Command that starts an Agent Client Protocol agent, which checks \
+                             summaries and writes the project notes. Claude Code: \
+                             npx -y @agentclientprotocol/claude-agent-acp (it uses your \
+                             `claude` login). Empty: no Claude.",
+                        ),
+                        (
+                            "Claude model:",
+                            &mut params.agent_model,
+                            "the agent's default",
+                            "Such as opus, sonnet or a full model id. Empty: the agent's \
+                             default, which may need usage credits on your account.",
                         ),
                     ] {
                         let label = ui.label(label);
@@ -849,9 +1368,15 @@ impl PlinxApp {
             None => {}
             Some(false) => self.parameters = None,
             Some(true) => {
-                let (root, program) = (params.notes_root.clone(), params.plaud_bin.clone());
-                let all = params.download_all_at_start;
-                match self.apply_parameters(&root, &program, all) {
+                let params = Parameters {
+                    notes_root: params.notes_root.clone(),
+                    plaud_bin: params.plaud_bin.clone(),
+                    download_all_at_start: params.download_all_at_start,
+                    agent_command: params.agent_command.clone(),
+                    agent_model: params.agent_model.clone(),
+                    error: None,
+                };
+                match self.apply_parameters(&params) {
                     Ok(()) => self.parameters = None,
                     Err(e) => {
                         if let Some(params) = &mut self.parameters {
@@ -898,6 +1423,12 @@ impl PlinxApp {
                     ui.label(format!("{} recordings", self.files.len()));
                 }
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.toggle_value(&mut self.conversation_open, "Claude conversation");
+                if self.agent_run.is_some() {
+                    ui.spinner();
+                }
+            });
         });
         ui.add_space(2.0);
     }
@@ -1162,6 +1693,17 @@ impl PlinxApp {
                         self.move_to_target(std::slice::from_ref(&id));
                     }
                 }
+                let blocker = self.review_blocker(&id);
+                if ui
+                    .add_enabled(
+                        blocker.is_none(),
+                        egui::Button::new("Check summary with Claude"),
+                    )
+                    .on_disabled_hover_text(blocker.unwrap_or_default())
+                    .clicked()
+                {
+                    self.check_summary(&ctx, &id);
+                }
             }
             None => {
                 ui.label(format!(
@@ -1351,19 +1893,14 @@ fn download(
             cached.map_or_else(|| backend.transcript(id), Ok)?,
         ),
     };
+    // Once Claude corrected the summary, Plaud's version goes next to it, not over it.
+    let file = match kind {
+        ContentKind::Summary if dir.join(ORIGINAL_SUMMARY_FILE).exists() => ORIGINAL_SUMMARY_FILE,
+        _ => file,
+    };
     let path = dir.join(file);
     std::fs::write(&path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
-}
-
-/// `~/notes` → `$HOME/notes`.
-fn expand_home(path: &str) -> PathBuf {
-    match (path.strip_prefix("~"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
-            PathBuf::from(home).join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(path),
-    }
 }
 
 #[cfg(test)]

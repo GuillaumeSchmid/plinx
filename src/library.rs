@@ -18,6 +18,13 @@ pub const METADATA_FILE: &str = "metadata.json";
 pub const ID_FILE: &str = "id.txt";
 pub const SUMMARY_FILE: &str = "summary.md";
 pub const TRANSCRIPT_FILE: &str = "transcript.txt";
+/// The summary as Plaud made it, kept when Claude corrects `summary.md`.
+pub const ORIGINAL_SUMMARY_FILE: &str = "summary.original.md";
+/// What Claude corrected in the summary.
+pub const REVIEW_FILE: &str = "review.md";
+/// The folder at the root where Claude writes the state of the projects, one file per
+/// subject. It is not a subfolder for notes.
+pub const PROJECTS_DIR: &str = "notes";
 /// Audio is saved as `audio.<ext>`, the extension depending on the source.
 pub const AUDIO_STEM: &str = "audio";
 /// How deep subfolders are looked for.
@@ -87,6 +94,7 @@ impl Library {
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .map(|e| e.file_name())
             .filter(|name| !name.to_string_lossy().starts_with('.'))
+            .filter(|name| depth > 0 || name != PROJECTS_DIR)
             .collect();
         dirs.sort();
         for name in dirs {
@@ -143,6 +151,9 @@ impl Library {
             .chain(std::iter::once(format!("{base} [{short_id}]")))
             .chain((2..).map(|n| format!("{base} [{short_id}] {n}")));
         for candidate in candidates {
+            if folder.as_os_str().is_empty() && candidate == PROJECTS_DIR {
+                continue;
+            }
             let rel = folder.join(candidate);
             let taken_by_note = self
                 .notes
@@ -319,6 +330,9 @@ mod tests {
         );
         fs::create_dir_all(root.join("Empty")).unwrap();
         fs::create_dir_all(root.join(".hidden")).unwrap();
+        // Claude's project files: not a subfolder at the root, an ordinary one below.
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::create_dir_all(root.join("Empty/notes")).unwrap();
         // A Plaud-style metadata file, with fields we don't know.
         fs::create_dir_all(root.join("Old")).unwrap();
         fs::write(
@@ -329,7 +343,20 @@ mod tests {
 
         let lib = Library::scan(root);
         let folders: Vec<String> = lib.folders().iter().map(|f| display_folder(f)).collect();
-        assert_eq!(folders, ["/", "/Empty", "/Projects", "/Projects/Tweezer"]);
+        assert_eq!(
+            folders,
+            [
+                "/",
+                "/Empty",
+                "/Empty/notes",
+                "/Projects",
+                "/Projects/Tweezer"
+            ]
+        );
+        assert_eq!(
+            lib.note_dir_for("f_n", "notes", Path::new("")),
+            Path::new("notes [f_n]")
+        );
         assert_eq!(lib.note("f_a").unwrap().folder(), Path::new(""));
         let b = lib.note("f_b").unwrap();
         assert_eq!(b.folder(), Path::new("Projects/Tweezer"));

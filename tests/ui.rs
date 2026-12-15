@@ -7,7 +7,8 @@ use egui::accesskit::{Role, Toggled};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use plinx::PlinxApp;
-use plinx::app::Loadable;
+use plinx::acp::{Assistant, Event, Task};
+use plinx::app::{Entry, Loadable};
 use plinx::plaud::{Backend, ContentKind, FileDetails, FileEntry, Result};
 use tempfile::TempDir;
 
@@ -671,4 +672,272 @@ fn startup_download_can_be_turned_off() {
         harness_with(PlinxApp::new_inline(MockBackend::sample()).with_config_file(config));
     assert!(harness.query_by_label_contains("missing file(s)").is_none());
     assert!(!notes.join("Newest meeting").exists());
+}
+
+/// Claude, as a script.
+type Script = dyn Fn(&Task, &mut dyn FnMut(Event)) -> Result<String> + Send + Sync;
+
+struct MockAssistant(Box<Script>);
+
+impl MockAssistant {
+    fn new(
+        script: impl Fn(&Task, &mut dyn FnMut(Event)) -> Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Box::new(script))
+    }
+}
+
+impl Assistant for MockAssistant {
+    fn run(&self, task: &Task, on_event: &mut dyn FnMut(Event)) -> Result<String> {
+        (self.0)(task, on_event)
+    }
+}
+
+fn open_claude_menu(harness: &mut Harness<'static, PlinxApp>) {
+    harness
+        .get_by_role_and_label(Role::Button, "Claude")
+        .click();
+    harness.run();
+}
+
+#[test]
+fn claude_corrects_a_summary() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Inbox/Old", "f_a");
+    existing_note(root.path(), "Inbox/Other", "f_x");
+    let base = root.path().canonicalize().unwrap();
+    let claude = MockAssistant::new(move |task, on_event| {
+        let summary = base.join("Inbox/Old/summary.md");
+        assert!(
+            task.prompt.contains(&summary.display().to_string()),
+            "{}",
+            task.prompt
+        );
+        assert!(task.prompt.contains("Oldest meeting"));
+        assert!(task.sandbox.can_write(&summary));
+        assert!(
+            !task
+                .sandbox
+                .can_write(&base.join("Inbox/Old/transcript.txt"))
+        );
+        assert!(!task.sandbox.can_write(&base.join("Inbox/Other/summary.md")));
+        assert!(task.sandbox.can_read(&base.join("Inbox/Other/summary.md")));
+        on_event(Event::Info("Connected to fake".into()));
+        on_event(Event::Tool {
+            id: "t1".into(),
+            title: "Edit summary.md".into(),
+            kind: "edit".into(),
+            status: "pending".into(),
+        });
+        std::fs::write(&summary, "# Saved later\n").unwrap();
+        on_event(Event::Wrote(summary));
+        on_event(Event::Tool {
+            id: "t1".into(),
+            title: "Edit summary.md".into(),
+            kind: "edit".into(),
+            status: "completed".into(),
+        });
+        on_event(Event::Text("Fixed the ".into()));
+        on_event(Event::Text("title.".into()));
+        Ok("Fixed the title.".into())
+    });
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(root.path())
+        .with_assistant(claude);
+    let mut harness = harness_with(app);
+
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    harness.get_by_label("Saved earlier"); // the note's own summary, not Plaud's
+    harness.get_by_label("Check summary with Claude").click();
+    harness.run();
+
+    let note = root.path().join("Inbox/Old");
+    let read = |f: &str| std::fs::read_to_string(note.join(f)).unwrap();
+    assert_eq!(read("summary.md"), "# Saved later\n");
+    assert_eq!(read("summary.original.md"), "# Saved earlier\n");
+    assert_eq!(read("review.md"), "Fixed the title.\n");
+    harness.get_by_label("Saved later");
+    harness.get_by_label("Claude checked the summary of “Oldest meeting”");
+
+    // The conversation panel opened, with the whole exchange.
+    harness.get_by_label("Check the summary of “Oldest meeting”");
+    harness.get_by_label_contains("Check the summary of the recording “Oldest meeting”");
+    harness.get_by_label("Connected to fake");
+    harness.get_by_label("edit: Edit summary.md (completed)");
+    harness.get_by_label("wrote Inbox/Old/summary.md");
+    harness.get_by_label("Fixed the title.");
+    harness.get_by_label("Done.");
+    let conversation = harness.state().conversation();
+    assert_eq!(conversation.len(), 6, "{conversation:#?}");
+    assert!(!harness.state().agent_busy());
+
+    // A new download of the summary keeps Claude's corrections.
+    harness.get_by_label("Download summary").click();
+    harness.run();
+    assert_eq!(read("summary.md"), "# Saved later\n");
+    assert_eq!(read("summary.original.md"), "# Old summary\n");
+}
+
+#[test]
+fn claude_writes_project_notes() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Inbox/Old", "f_a");
+    let base = root.path().canonicalize().unwrap();
+    let claude = MockAssistant::new(move |task, on_event| {
+        assert!(
+            task.prompt
+                .contains(&base.join("notes").display().to_string())
+        );
+        assert!(task.sandbox.can_write(&base.join("notes/alpha.md")));
+        assert!(!task.sandbox.can_write(&base.join("Inbox/Old/summary.md")));
+        std::fs::create_dir_all(base.join("notes")).unwrap();
+        std::fs::write(base.join("notes/alpha.md"), "# Alpha\n").unwrap();
+        on_event(Event::Refused(
+            "rm -rf: execute tools are not allowed".into(),
+        ));
+        Ok("Wrote notes/alpha.md".into())
+    });
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(root.path())
+        .with_assistant(claude);
+    let mut harness = harness_with(app);
+
+    open_claude_menu(&mut harness);
+    harness
+        .get_by_label("Update the project notes in notes/")
+        .click();
+    harness.run();
+    assert!(root.path().join("notes/alpha.md").is_file());
+    harness.get_by_label("Update the project notes");
+    harness.get_by_label("refused: rm -rf: execute tools are not allowed");
+    harness.get_by_label_contains("Claude updated the project notes in");
+
+    // `notes/` is not a folder for recordings.
+    let rescanned = PlinxApp::new_inline(MockBackend::sample()).with_notes_root(root.path());
+    assert!(!rescanned.library().folders().contains(Path::new("notes")));
+}
+
+#[test]
+fn claude_failure_is_shown() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Old", "f_a");
+    let claude = MockAssistant::new(|_, _| Err("Claude is not logged in".into()));
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(root.path())
+        .with_assistant(claude);
+    let mut harness = harness_with(app);
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    harness.get_by_label("Check summary with Claude").click();
+    harness.run();
+    harness.get_by_label("Failed: Claude is not logged in");
+    assert!(matches!(
+        harness.state().conversation().last(),
+        Some(Entry::Done(Err(_)))
+    ));
+    // The summary is untouched.
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("Old/summary.md")).unwrap(),
+        "# Saved earlier\n"
+    );
+}
+
+#[test]
+fn claude_needs_an_agent_and_a_saved_summary() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Old", "f_a");
+    let mut harness =
+        harness_with(PlinxApp::new_inline(MockBackend::sample()).with_notes_root(root.path()));
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    let button = harness.get_by_label("Check summary with Claude");
+    assert!(button.accesskit_node().is_disabled());
+
+    let claude = MockAssistant::new(|_, _| Ok(String::new()));
+    let mut harness = harness_with(
+        PlinxApp::new_inline(MockBackend::sample())
+            .with_notes_root(root.path())
+            .with_assistant(claude),
+    );
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    assert!(
+        !harness
+            .get_by_label("Check summary with Claude")
+            .accesskit_node()
+            .is_disabled()
+    );
+    // Not saved yet: nothing to check.
+    harness.get_by_label("Newest meeting").click();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("Check summary with Claude")
+            .is_none()
+    );
+}
+
+#[test]
+fn claude_agent_is_set_in_parameters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("plinx.json");
+    write_config(&config, &tmp.path().join("notes"), false);
+    let made: Arc<Mutex<Vec<String>>> = Arc::default();
+    let factory = {
+        let made = Arc::clone(&made);
+        move |command: &str| {
+            made.lock().unwrap().push(command.to_owned());
+            if command.contains('\'') {
+                return Err("unclosed quote".to_owned());
+            }
+            Ok(MockAssistant::new(|_, _| Ok(String::new())))
+        }
+    };
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_config_file(config.clone())
+        .with_assistant_factory(factory);
+    let mut harness = harness_with(app);
+    // The default command, from the config.
+    assert_eq!(
+        *made.lock().unwrap(),
+        ["npx -y @agentclientprotocol/claude-agent-acp"]
+    );
+
+    open_parameters(&mut harness);
+    set_field(&mut harness, "Claude agent (ACP):", "my-agent 'oops");
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Claude agent: unclosed quote");
+
+    set_field(&mut harness, "Claude agent (ACP):", "my-agent --acp");
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(harness.query_by_label("Parameters").is_none());
+    assert_eq!(harness.state().agent_command(), "my-agent --acp");
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("my-agent --acp"), "{saved}");
+    assert!(saved.contains(r#""agent_model": "opus""#), "{saved}");
+
+    open_parameters(&mut harness);
+    set_field(&mut harness, "Claude model:", "sonnet");
+    harness.get_by_label("OK").click();
+    harness.run();
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains(r#""agent_model": "sonnet""#), "{saved}");
+
+    // Empty: no Claude.
+    open_parameters(&mut harness);
+    set_field(&mut harness, "Claude agent (ACP):", "");
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    open_claude_menu(&mut harness);
+    assert!(
+        harness
+            .get_by_label("Update the project notes in notes/")
+            .accesskit_node()
+            .is_disabled()
+    );
 }

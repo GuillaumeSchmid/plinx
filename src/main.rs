@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use plinx::acp::AcpAgent;
 use plinx::{CliBackend, PlinxApp};
 
 struct Plinx(PlinxApp);
@@ -30,6 +31,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Plinx",
         options,
-        Box::new(|_cc| Ok(Box::new(Plinx(PlinxApp::new(backend))))),
+        Box::new(|_cc| {
+            let app = PlinxApp::new(backend).with_assistant_factory(AcpAgent::new);
+            Ok(Box::new(Plinx(app)))
+        }),
     )
 }

@@ -105,17 +105,7 @@ impl CliBackend {
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
-        let mut command = Command::new(&self.program);
-        // An npm-installed `plaud` is a `#!/usr/bin/env node` script: put its own folder
-        // first on PATH, so it runs with the `node` installed next to it (as nvm does).
-        if let Some(dir) = self.program.parent().filter(|d| d.is_absolute()) {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let dirs = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path));
-            if let Ok(path) = std::env::join_paths(dirs) {
-                command.env("PATH", path);
-            }
-        }
-        let output = command
+        let output = node_command(&self.program)
             .args(args)
             .env("NO_COLOR", "1")
             .env("PLAUD_NO_UPDATE_NOTIFIER", "1")
@@ -176,9 +166,15 @@ impl Backend for CliBackend {
 /// newest Node version installed with nvm (`$NVM_DIR`, else `~/.nvm`), which is not on
 /// PATH when the app is started from a desktop launcher.
 pub fn find_plaud() -> PathBuf {
+    find_program("plaud")
+}
+
+/// The executable `name` (such as `plaud` or `npx`): `name` itself when it is on PATH, else
+/// the one of the newest Node version installed with nvm that has it, else `name`.
+pub fn find_program(name: &str) -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    if find_in_path("plaud", &path).is_some() {
-        return PathBuf::from("plaud");
+    if find_in_path(name, &path).is_some() {
+        return PathBuf::from(name);
     }
     let nvm_dirs = std::env::var_os("NVM_DIR")
         .filter(|d| !d.is_empty())
@@ -186,9 +182,24 @@ pub fn find_plaud() -> PathBuf {
         .into_iter()
         .chain(crate::config::home().map(|h| h.join(".nvm")));
     nvm_dirs
-        .filter_map(|dir| find_in_nvm(&dir))
+        .filter_map(|dir| find_in_nvm(&dir, name))
         .next()
-        .unwrap_or_else(|| PathBuf::from("plaud"))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// A command running `program`. An npm-installed program is a `#!/usr/bin/env node`
+/// script: its own folder goes first on PATH, so it runs with the `node` installed next to
+/// it (as nvm does), and so do the programs it starts.
+pub fn node_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    if let Some(dir) = program.parent().filter(|d| d.is_absolute()) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path));
+        if let Ok(path) = std::env::join_paths(dirs) {
+            command.env("PATH", path);
+        }
+    }
+    command
 }
 
 /// The executable `name` in one of the folders of the PATH-like list `path`.
@@ -198,18 +209,18 @@ fn find_in_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-/// `<nvm_dir>/versions/node/v<X.Y.Z>/bin/plaud`, for the highest version that has one.
-fn find_in_nvm(nvm_dir: &Path) -> Option<PathBuf> {
+/// `<nvm_dir>/versions/node/v<X.Y.Z>/bin/<name>`, for the highest version that has one.
+fn find_in_nvm(nvm_dir: &Path, name: &str) -> Option<PathBuf> {
     std::fs::read_dir(nvm_dir.join("versions").join("node"))
         .ok()?
         .flatten()
         .filter_map(|entry| {
             let version = parse_node_version(&entry.file_name().to_string_lossy())?;
-            let plaud = entry.path().join("bin").join("plaud");
-            is_executable(&plaud).then_some((version, plaud))
+            let program = entry.path().join("bin").join(name);
+            is_executable(&program).then_some((version, program))
         })
         .max_by_key(|(version, _)| *version)
-        .map(|(_, plaud)| plaud)
+        .map(|(_, program)| program)
 }
 
 /// `v24.13.0` → `(24, 13, 0)`.
@@ -469,8 +480,11 @@ Page 1
         executable(&node.join("v24.10.0/bin/plaud"), "");
         std::fs::create_dir_all(node.join("v25.0.0/bin")).unwrap(); // no plaud there
         executable(&node.join("system/bin/plaud"), ""); // not a version
-        assert_eq!(find_in_nvm(&nvm), Some(node.join("v24.10.0/bin/plaud")));
-        assert_eq!(find_in_nvm(&tmp.path().join("none")), None);
+        assert_eq!(
+            find_in_nvm(&nvm, "plaud"),
+            Some(node.join("v24.10.0/bin/plaud"))
+        );
+        assert_eq!(find_in_nvm(&tmp.path().join("none"), "plaud"), None);
 
         let path =
             std::env::join_paths([tmp.path().join("none"), node.join("v9.0.0/bin")]).unwrap();

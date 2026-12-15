@@ -17,6 +17,10 @@ pub struct Config {
     pub plaud_bin: PathBuf,
     /// Whether to download everything not saved yet once the recordings are listed.
     pub download_all_at_start: bool,
+    /// The command that starts the ACP agent (Claude); empty for none.
+    pub agent_command: String,
+    /// The Claude model, such as `opus`; empty for the agent's default.
+    pub agent_model: String,
 }
 
 impl Default for Config {
@@ -26,6 +30,8 @@ impl Default for Config {
             target_folder: PathBuf::new(),
             plaud_bin: PathBuf::new(),
             download_all_at_start: true,
+            agent_command: crate::acp::DEFAULT_AGENT_COMMAND.to_owned(),
+            agent_model: crate::acp::DEFAULT_MODEL.to_owned(),
         }
     }
 }
@@ -65,6 +71,16 @@ pub(crate) fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// `~/notes` → `$HOME/notes`.
+pub fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~"), home()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
 fn default_notes_root() -> PathBuf {
     home().map_or_else(
         || PathBuf::from("plaud-notes"),
@@ -86,6 +102,8 @@ mod tests {
             target_folder: "Projects/X".into(),
             plaud_bin: "/opt/plaud/bin/plaud".into(),
             download_all_at_start: false,
+            agent_command: "my-agent --acp".into(),
+            agent_model: String::new(),
         };
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
