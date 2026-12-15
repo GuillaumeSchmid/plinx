@@ -2,13 +2,14 @@
 //!
 //! Plinx is the ACP *client*. It starts an agent (by default the Claude adapter, see
 //! [`DEFAULT_AGENT_COMMAND`]), talks newline-delimited JSON-RPC 2.0 (ACP v1) over its
-//! stdin and stdout, sends one prompt, and serves what the agent asks for meanwhile: file
-//! reads and writes, and permissions for its own tools, both limited by a [`Sandbox`].
+//! stdin and stdout, opens a session, sends it prompts one after the other (the user can
+//! answer Claude's questions), and serves what the agent asks for meanwhile: file reads and
+//! writes, and permissions for its own tools, both limited by a [`Sandbox`].
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
@@ -63,21 +64,34 @@ pub enum Event {
     Refused(String),
 }
 
-/// One request to the agent.
-pub struct Task {
-    pub prompt: String,
+/// How to start a session.
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
     pub sandbox: Sandbox,
     /// The Claude model (such as `opus`), if not the agent's default. Other agents ignore it.
     pub model: Option<String>,
-    /// Set to stop the agent.
-    pub cancel: Arc<AtomicBool>,
 }
 
-/// Something that runs a [`Task`]: the ACP agent, or a mock in tests.
+/// Something that starts agent sessions: the ACP agent, or a mock in tests.
 pub trait Assistant: Send + Sync + 'static {
-    /// Runs `task` to its end, reporting what happens to `on_event`; returns the agent's
-    /// final answer.
-    fn run(&self, task: &Task, on_event: &mut dyn FnMut(Event)) -> Result<String>;
+    /// Starts a session in which the agent may touch what `config.sandbox` allows.
+    fn start(
+        &self,
+        config: SessionConfig,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Box<dyn Session>>;
+}
+
+/// A conversation with the agent. Dropping it stops the agent.
+pub trait Session: Send {
+    /// Sends `prompt` and serves the agent until its turn ends, reporting what happens to
+    /// `on_event`; returns its final answer. Setting `cancel` stops the turn.
+    fn prompt(
+        &mut self,
+        prompt: &str,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<String>;
 }
 
 /// What the agent may touch: it reads anything under the root, and writes only the files
@@ -212,11 +226,15 @@ impl AcpAgent {
 }
 
 impl Assistant for AcpAgent {
-    fn run(&self, task: &Task, on_event: &mut dyn FnMut(Event)) -> Result<String> {
+    fn start(
+        &self,
+        config: SessionConfig,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Box<dyn Session>> {
         let program = &self.command.program;
         let mut child = node_command(program)
             .args(&self.command.args)
-            .current_dir(task.sandbox.root())
+            .current_dir(config.sandbox.root())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -225,6 +243,7 @@ impl Assistant for AcpAgent {
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
+            let _ = child.kill();
             return Err("cannot talk to the agent".to_owned());
         };
         // The last lines of its error output explain why it stopped, if it does.
@@ -244,48 +263,91 @@ impl Assistant for AcpAgent {
                 }
             });
         }
-
-        let result = run_session(stdout, stdin, task, on_event);
-
-        // Its input is closed now: give it a moment to exit by itself (so that what `npx`
-        // started exits too), then stop it.
-        let deadline = Instant::now() + EXIT_GRACE;
-        while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        result.map_err(|e| {
-            let tail = stderr_tail.lock().expect("stderr tail poisoned");
-            if e.ends_with(AGENT_STOPPED) && !tail.is_empty() {
-                let lines: Vec<&str> = tail.iter().map(String::as_str).collect();
-                format!("{e}: {}", lines.join(" / "))
-            } else {
-                e
-            }
-        })
+        let mut session = AcpSession {
+            connection: None,
+            child: Some(child),
+            stderr_tail,
+        };
+        let connection =
+            open_session(stdout, stdin, config, on_event).map_err(|e| session.explain(e))?;
+        session.connection = Some(connection);
+        Ok(Box::new(session))
     }
 }
 
 const AGENT_STOPPED: &str = "the agent stopped";
 
-/// Runs `task` over an ACP connection: `reader` is the agent's output, `writer` its input.
-/// Returns the agent's final answer: what it said after its last tool call.
-pub fn run_session(
+/// A session with an agent process, which is stopped when the session is dropped.
+struct AcpSession {
+    connection: Option<Connection<ChildStdin>>,
+    child: Option<Child>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl AcpSession {
+    /// Adds the end of the agent's error output to `error` when it stopped.
+    fn explain(&self, error: String) -> String {
+        let tail = self.stderr_tail.lock().expect("stderr tail poisoned");
+        if error.ends_with(AGENT_STOPPED) && !tail.is_empty() {
+            let lines: Vec<&str> = tail.iter().map(String::as_str).collect();
+            format!("{error}: {}", lines.join(" / "))
+        } else {
+            error
+        }
+    }
+}
+
+impl Session for AcpSession {
+    fn prompt(
+        &mut self,
+        prompt: &str,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<String> {
+        let connection = self.connection.as_mut().ok_or(AGENT_STOPPED)?;
+        let result = connection.prompt(prompt, cancel, on_event);
+        result.map_err(|e| self.explain(e))
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        let connection = self.connection.take();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // In the background, not to hold up the interface: close its input, give it a
+        // moment to exit by itself (so that what `npx` started exits too), then stop it.
+        std::thread::spawn(move || {
+            drop(connection);
+            let deadline = Instant::now() + EXIT_GRACE;
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
+}
+
+/// Opens an ACP session: `reader` is the agent's output, `writer` its input.
+pub fn open_session<W: Write>(
     reader: impl Read + Send + 'static,
-    writer: impl Write,
-    task: &Task,
+    writer: W,
+    config: SessionConfig,
     on_event: &mut dyn FnMut(Event),
-) -> Result<String> {
+) -> Result<Connection<W>> {
     let mut connection = Connection {
         writer,
         incoming: read_lines(reader),
         next_id: 0,
         session_id: String::new(),
+        sandbox: config.sandbox,
         tools: HashMap::new(),
         reply: String::new(),
     };
-    connection.run(task, on_event)
+    connection.open(config.model.as_deref(), on_event)?;
+    Ok(connection)
 }
 
 /// Sends each line of `reader` on a channel, which disconnects at the end of the input.
@@ -328,18 +390,23 @@ struct ToolInfo {
     paths: Vec<PathBuf>,
 }
 
-struct Connection<W: Write> {
+/// An open ACP session.
+pub struct Connection<W: Write> {
     writer: W,
     incoming: Receiver<String>,
     next_id: u64,
     session_id: String,
+    sandbox: Sandbox,
     tools: HashMap<String, ToolInfo>,
     /// What the agent said since its last tool call.
     reply: String,
 }
 
+/// Never set: the start of a session cannot be cancelled.
+static NO_CANCEL: AtomicBool = AtomicBool::new(false);
+
 impl<W: Write> Connection<W> {
-    fn run(&mut self, task: &Task, on_event: &mut dyn FnMut(Event)) -> Result<String> {
+    fn open(&mut self, model: Option<&str>, on_event: &mut dyn FnMut(Event)) -> Result<()> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": {
@@ -349,7 +416,7 @@ impl<W: Write> Connection<W> {
             "clientInfo": {"name": "plinx", "title": "Plinx", "version": env!("CARGO_PKG_VERSION")},
         });
         let init = self
-            .call("initialize", params, task, on_event)
+            .call("initialize", params, &NO_CANCEL, on_event)
             .map_err(|e| format!("the agent did not start: {}", e.message))?;
         let version = init["protocolVersion"].as_u64();
         if version != Some(PROTOCOL_VERSION) {
@@ -369,16 +436,16 @@ impl<W: Write> Connection<W> {
         // shell, and none of the user's Claude Code settings, whose rules could allow edits
         // without asking. Other agents ignore this.
         let mut claude_options = json!({"tools": CLAUDE_TOOLS, "settingSources": []});
-        if let Some(model) = &task.model {
+        if let Some(model) = model {
             claude_options["model"] = json!(model);
         }
         let params = json!({
-            "cwd": task.sandbox.root(),
+            "cwd": self.sandbox.root(),
             "mcpServers": [],
             "_meta": {"claudeCode": {"options": claude_options}},
         });
         let session = self
-            .call("session/new", params, task, on_event)
+            .call("session/new", params, &NO_CANCEL, on_event)
             .map_err(|e| match e.code {
                 -32000 => format!(
                     "Claude is not logged in: run `claude` in a terminal and log in with \
@@ -391,14 +458,24 @@ impl<W: Write> Connection<W> {
             .as_str()
             .ok_or("the agent gave no session id")?
             .to_owned();
-        self.ask_before_edits(&session["modes"], task, on_event)?;
+        self.ask_before_edits(&session["modes"], on_event)
+    }
 
+    /// Sends `prompt` and serves the agent until its turn ends; returns its final answer:
+    /// what it said after its last tool call.
+    pub fn prompt(
+        &mut self,
+        prompt: &str,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<String> {
+        self.reply.clear();
         let params = json!({
             "sessionId": self.session_id,
-            "prompt": [{"type": "text", "text": task.prompt}],
+            "prompt": [{"type": "text", "text": prompt}],
         });
         let result = self
-            .call("session/prompt", params, task, on_event)
+            .call("session/prompt", params, cancel, on_event)
             .map_err(|e| e.message)?;
         match result["stopReason"].as_str().unwrap_or("end_turn") {
             "end_turn" => Ok(self.reply.trim().to_owned()),
@@ -411,12 +488,7 @@ impl<W: Write> Connection<W> {
     /// Puts the session in the mode where the agent asks before each edit (the Claude
     /// adapter may start in `auto`, where Claude approves its own tool calls). An agent
     /// without modes is left as it is.
-    fn ask_before_edits(
-        &mut self,
-        modes: &Value,
-        task: &Task,
-        on_event: &mut dyn FnMut(Event),
-    ) -> Result<()> {
+    fn ask_before_edits(&mut self, modes: &Value, on_event: &mut dyn FnMut(Event)) -> Result<()> {
         let Some(available) = modes["availableModes"].as_array() else {
             return Ok(());
         };
@@ -430,7 +502,7 @@ impl<W: Write> Connection<W> {
             ));
         }
         let params = json!({"sessionId": self.session_id, "modeId": ASKING_MODE});
-        self.call("session/set_mode", params, task, on_event)
+        self.call("session/set_mode", params, &NO_CANCEL, on_event)
             .map_err(|e| format!("cannot make the agent ask before edits: {}", e.message))?;
         let previous = modes["currentModeId"].as_str().unwrap_or("?");
         on_event(Event::Info(format!(
@@ -453,7 +525,7 @@ impl<W: Write> Connection<W> {
         &mut self,
         method: &str,
         params: Value,
-        task: &Task,
+        cancel: &AtomicBool,
         on_event: &mut dyn FnMut(Event),
     ) -> std::result::Result<Value, RpcError> {
         let id = self.next_id;
@@ -462,7 +534,7 @@ impl<W: Write> Connection<W> {
         let mut cancel_deadline: Option<Instant> = None;
         loop {
             if cancel_deadline.is_none()
-                && task.cancel.load(Ordering::Relaxed)
+                && cancel.load(Ordering::Relaxed)
                 && !self.session_id.is_empty()
             {
                 let params = json!({"sessionId": self.session_id});
@@ -483,7 +555,7 @@ impl<W: Write> Connection<W> {
             let params = &message["params"];
             match (message["method"].as_str(), message.get("id")) {
                 (Some(method), Some(request_id)) => {
-                    let response = match self.handle_request(method, params, task, on_event) {
+                    let response = match self.handle_request(method, params, on_event) {
                         Ok(result) => json!({"jsonrpc": "2.0", "id": request_id, "result": result}),
                         Err((code, message)) => json!({
                             "jsonrpc": "2.0",
@@ -516,7 +588,6 @@ impl<W: Write> Connection<W> {
         &mut self,
         method: &str,
         params: &Value,
-        task: &Task,
         on_event: &mut dyn FnMut(Event),
     ) -> std::result::Result<Value, (i64, String)> {
         const INVALID: i64 = -32602;
@@ -530,7 +601,7 @@ impl<W: Write> Connection<W> {
         match method {
             "fs/read_text_file" => {
                 let path = path()?;
-                if !task.sandbox.can_read(&path) {
+                if !self.sandbox.can_read(&path) {
                     on_event(Event::Refused(format!(
                         "reading {}: outside the notes folder",
                         path.display()
@@ -539,7 +610,7 @@ impl<W: Write> Connection<W> {
                         INVALID,
                         format!(
                             "Plinx only gives access to the notes folder {}",
-                            task.sandbox.root().display()
+                            self.sandbox.root().display()
                         ),
                     ));
                 }
@@ -551,17 +622,17 @@ impl<W: Write> Connection<W> {
             }
             "fs/write_text_file" => {
                 let path = path()?;
-                if !task.sandbox.can_write(&path) {
+                if !self.sandbox.can_write(&path) {
                     on_event(Event::Refused(format!(
                         "writing {}: only {} may be changed",
                         path.display(),
-                        task.sandbox.writable_text()
+                        self.sandbox.writable_text()
                     )));
                     return Err((
                         INVALID,
                         format!(
                             "Plinx only lets you change {}",
-                            task.sandbox.writable_text()
+                            self.sandbox.writable_text()
                         ),
                     ));
                 }
@@ -575,19 +646,14 @@ impl<W: Write> Connection<W> {
                 on_event(Event::Wrote(path));
                 Ok(json!({}))
             }
-            "session/request_permission" => Ok(self.permission(params, task, on_event)),
+            "session/request_permission" => Ok(self.permission(params, on_event)),
             _ => Err((-32601, format!("Plinx does not support {method}"))),
         }
     }
 
     /// Answers a permission request: reads in the notes folder and edits of the writable
     /// paths are allowed, everything else (commands, web access, other files) refused.
-    fn permission(
-        &mut self,
-        params: &Value,
-        task: &Task,
-        on_event: &mut dyn FnMut(Event),
-    ) -> Value {
+    fn permission(&mut self, params: &Value, on_event: &mut dyn FnMut(Event)) -> Value {
         let call = &params["toolCall"];
         let tool = self.update_tool(call);
         let title = if tool.title.is_empty() {
@@ -595,7 +661,7 @@ impl<W: Write> Connection<W> {
         } else {
             tool.title.clone()
         };
-        let sandbox = &task.sandbox;
+        let sandbox = &self.sandbox;
         let refusal = match tool.kind.as_str() {
             "read" | "search" | "think" => (!tool.paths.iter().all(|p| sandbox.can_read(p)))
                 .then(|| "outside the notes folder".to_owned()),
@@ -821,7 +887,15 @@ mod tests {
         }
     }
 
-    /// Runs `script` as the agent of a session for `task`.
+    /// What a test session needs.
+    struct Task {
+        prompts: Vec<&'static str>,
+        sandbox: Sandbox,
+        cancel: Arc<AtomicBool>,
+    }
+
+    /// Runs `script` as the agent of a session for `task`, which sends its prompts one
+    /// after the other; returns the last answer.
     fn with_agent(
         task: &Task,
         script: impl FnOnce(FakeAgent) + Send + 'static,
@@ -835,16 +909,26 @@ mod tests {
             });
         });
         let mut events = Vec::new();
-        let result = run_session(client_in, client_out, task, &mut |e| events.push(e));
+        let on_event = &mut |e| events.push(e);
+        let config = SessionConfig {
+            sandbox: task.sandbox.clone(),
+            model: Some("opus".to_owned()),
+        };
+        let result = open_session(client_in, client_out, config, on_event).and_then(|mut c| {
+            let mut answer = Ok(String::new());
+            for prompt in &task.prompts {
+                answer = Ok(c.prompt(prompt, &task.cancel, on_event)?);
+            }
+            answer
+        });
         agent.join().unwrap();
         (result, events)
     }
 
     fn task(root: &Path, writable: &[&Path]) -> Task {
         Task {
-            prompt: "check the note".to_owned(),
+            prompts: vec!["check the note"],
             sandbox: Sandbox::new(root, writable),
-            model: Some("opus".to_owned()),
             cancel: Arc::default(),
         }
     }
@@ -1050,7 +1134,39 @@ mod tests {
     fn reports_a_missing_program() {
         let tmp = tempfile::tempdir().unwrap();
         let agent = AcpAgent::new("/no/such/agent --acp").unwrap();
-        let err = agent.run(&task(tmp.path(), &[]), &mut |_| {}).unwrap_err();
+        let config = SessionConfig {
+            sandbox: Sandbox::new(tmp.path(), &[]),
+            model: None,
+        };
+        let err = agent.start(config, &mut |_| {}).err().unwrap();
         assert!(err.contains("cannot start `/no/such/agent`"), "{err}");
+    }
+
+    #[test]
+    fn keeps_the_session_for_the_next_prompts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut task = task(&root, &[]);
+        task.prompts = vec!["first", "second"];
+        let script = move |mut agent: FakeAgent| {
+            let first = agent.start(&root);
+            assert_eq!(first["params"]["prompt"][0]["text"], "first");
+            agent.update(json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "## Questions\n1. Who?"}}));
+            agent.send(json!({"jsonrpc": "2.0", "id": first["id"],
+                "result": {"stopReason": "end_turn"}}));
+            let second = agent.recv();
+            assert_eq!(second["method"], "session/prompt");
+            assert_eq!(second["params"]["sessionId"], "s1");
+            assert_eq!(second["params"]["prompt"][0]["text"], "second");
+            agent.update(json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Thanks."}}));
+            agent.send(json!({"jsonrpc": "2.0", "id": second["id"],
+                "result": {"stopReason": "end_turn"}}));
+        };
+        let (result, events) = with_agent(&task, script);
+        // Each answer starts afresh.
+        assert_eq!(result.unwrap(), "Thanks.");
+        assert!(events.contains(&Event::Text("## Questions\n1. Who?".to_owned())));
     }
 }

@@ -12,11 +12,12 @@ use egui::{
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
-use crate::acp::{Assistant, Event, Sandbox, Task};
+use crate::acp::{Assistant, Event, Sandbox, Session, SessionConfig};
 use crate::config::{Config, expand_home};
 use crate::library::{
-    AUDIO_STEM, Library, NoteMeta, ORIGINAL_SUMMARY_FILE, PROJECTS_DIR, REVIEW_FILE, SUMMARY_FILE,
-    TRANSCRIPT_FILE, display_folder, parse_folder, write_id_if_missing, write_meta_if_missing,
+    AUDIO_STEM, KNOWLEDGE_FILE, Library, NoteMeta, ORIGINAL_SUMMARY_FILE, PROJECTS_DIR,
+    REVIEW_FILE, SUMMARY_FILE, TRANSCRIPT_FILE, display_folder, parse_folder, write_id_if_missing,
+    write_meta, write_meta_if_missing,
 };
 use crate::plaud::{Backend, ContentKind, FileDetails, FileEntry, PAGE_SIZE, Result};
 use crate::prompts;
@@ -29,6 +30,10 @@ type BackendFactory = Box<dyn Fn(&Path) -> Arc<dyn Backend>>;
 /// Makes the assistant for an agent command (never called with an empty one).
 type AssistantFactory = Box<dyn Fn(&str) -> Result<Arc<dyn Assistant>>>;
 
+/// The icon of the button that downloads everything of a recording again. In the monospace
+/// font, which has it (the default proportional fonts have no such glyph).
+const SYNC_ICON: &str = "↻";
+
 /// Opens the parameters dialog.
 const PARAMETERS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 
@@ -40,15 +45,29 @@ enum Pool {
     Sync,
 }
 
+/// What asking for a download did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    Started,
+    /// It is saved already.
+    Saved,
+    /// It is being downloaded already.
+    Running,
+}
+
 /// One line of the conversation with Claude.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// The start of a request: what it is for, and the prompt sent.
+    /// The start of a conversation: what it is for, and the prompt sent.
     Request { title: String, prompt: String },
+    /// A message of the user in the conversation, as sent.
+    User(String),
     /// What the agent did or said.
     Event(Event),
-    /// The end of a request: Claude's final answer, or why it failed.
+    /// The end of a turn: Claude's final answer, or why it failed.
     Done(Result<String>),
+    /// The end of the conversation: the agent stopped.
+    Ended,
 }
 
 /// What Claude is asked to do.
@@ -58,9 +77,24 @@ enum AgentJob {
     Review { id: String },
     /// Write the state of the projects in `notes/`.
     Projects,
+    /// Talk about the notes.
+    Chat,
 }
 
-/// The request Claude is working on.
+/// The conversation with Claude that is open: the agent keeps its context from one
+/// message to the next.
+struct Conversation {
+    job: AgentJob,
+    /// `None` while Claude works on a turn (the turn has it).
+    session: Option<Box<dyn Session>>,
+    /// Where Claude's answers are kept, if anywhere.
+    answer_file: Option<PathBuf>,
+    turns: u32,
+    /// Whether Claude's last answer asks the user questions.
+    asked: bool,
+}
+
+/// The turn Claude is working on.
 struct AgentRun {
     number: u64,
     job: AgentJob,
@@ -207,6 +241,8 @@ enum Msg {
     AgentDone {
         run: u64,
         result: Result<String>,
+        /// The session, to go on with; `None` if it could not start.
+        session: Option<Box<dyn Session>>,
     },
 }
 
@@ -263,6 +299,10 @@ pub struct PlinxApp {
     conversation: Vec<Entry>,
     agent_run: Option<AgentRun>,
     runs: u64,
+    /// The conversation that is open, if any.
+    open_conversation: Option<Conversation>,
+    /// What the user is typing to Claude.
+    message_input: String,
     /// Whether the conversation panel is open.
     conversation_open: bool,
     /// The parameters dialog, when open.
@@ -418,6 +458,8 @@ impl PlinxApp {
             conversation: Vec::new(),
             agent_run: None,
             runs: 0,
+            open_conversation: None,
+            message_input: String::new(),
             conversation_open: false,
             parameters: None,
             filter: Filter::All,
@@ -461,6 +503,21 @@ impl PlinxApp {
     /// Whether Claude is working on a request.
     pub fn agent_busy(&self) -> bool {
         self.agent_run.is_some()
+    }
+
+    /// Whether a conversation with Claude is open.
+    pub fn conversation_is_open(&self) -> bool {
+        self.open_conversation.is_some()
+    }
+
+    /// Whether Claude works, or has a conversation open, on the recording `id`.
+    fn claude_on(&self, id: &str) -> bool {
+        let review = AgentJob::Review { id: id.to_owned() };
+        self.agent_run.as_ref().is_some_and(|r| r.job == review)
+            || self
+                .open_conversation
+                .as_ref()
+                .is_some_and(|c| c.job == review)
     }
 
     /// Switches to another notes root, reads it and saves the setting.
@@ -596,19 +653,12 @@ impl PlinxApp {
             if self.library.note(id).is_none() {
                 continue;
             }
-            let busy = ContentKind::ALL
-                .iter()
-                .any(|&k| self.downloads.get(&(id.clone(), k)) == Some(&Loadable::Loading));
-            if busy {
+            if self.is_downloading(id) {
                 errors.push("a download is still running".to_owned());
                 continue;
             }
-            if self
-                .agent_run
-                .as_ref()
-                .is_some_and(|r| r.job == AgentJob::Review { id: id.clone() })
-            {
-                errors.push("Claude is still checking it".to_owned());
+            if self.claude_on(id) {
+                errors.push("Claude is checking it (end the conversation first)".to_owned());
                 continue;
             }
             match self.library.move_note(id, &to) {
@@ -692,16 +742,92 @@ impl PlinxApp {
         Some(self.library.root().join(&note.dir).join(file))
     }
 
-    /// Downloads one piece of content of one recording into its note: the existing one,
-    /// or a new one in the target folder.
-    pub fn start_download(&mut self, ctx: &Context, id: &str, kind: ContentKind) {
-        self.download_in(ctx, id, kind, Pool::Foreground);
+    /// Downloads one piece of content of one recording into its note (the existing one, or
+    /// a new one in the target folder), unless it is saved there already. Returns whether
+    /// it was saved already.
+    pub fn start_download(&mut self, ctx: &Context, id: &str, kind: ContentKind) -> bool {
+        self.download_in(ctx, id, kind, Pool::Foreground, false) == Start::Saved
     }
 
-    fn download_in(&mut self, ctx: &Context, id: &str, kind: ContentKind, pool: Pool) {
+    /// Whether the note of `id` has `kind`.
+    fn is_saved(&self, id: &str, kind: ContentKind) -> bool {
+        self.library
+            .note(id)
+            .is_some_and(|n| n.saved.contains(&kind))
+    }
+
+    /// Whether a download of `id` is running.
+    fn is_downloading(&self, id: &str) -> bool {
+        ContentKind::ALL
+            .iter()
+            .any(|&k| self.downloads.get(&(id.to_owned(), k)) == Some(&Loadable::Loading))
+    }
+
+    /// What is known of the recording `id`, for its `metadata.json`.
+    fn note_meta(&self, id: &str) -> NoteMeta {
+        let row = self.files.iter().find(|r| r.entry.id == id);
+        let details = row.and_then(FileRow::details);
+        let field = |f: fn(&FileDetails) -> &String| details.map(f).cloned().unwrap_or_default();
+        NoteMeta {
+            id: id.to_owned(),
+            name: row.map_or(id, FileRow::name).to_owned(),
+            created_at: field(|d| &d.created_at),
+            start_at: field(|d| &d.start_at),
+            duration: field(|d| &d.duration),
+        }
+    }
+
+    /// Downloads everything of the recording `id` again, over what is saved (except a
+    /// summary corrected by Claude: Plaud's goes next to it), and refreshes its metadata.
+    pub fn sync_recording(&mut self, ctx: &Context, id: &str) {
+        if self.is_downloading(id) {
+            return;
+        }
+        if self.claude_on(id) {
+            self.notice = Some(Err(
+                "Claude is checking this recording (end the conversation first)".to_owned(),
+            ));
+            return;
+        }
+        let meta = self.note_meta(id);
+        if let Some(note) = self.library.note(id) {
+            let dir = self.library.root().join(&note.dir);
+            if let Err(e) = write_meta(&dir, &meta) {
+                self.notice = Some(Err(e));
+                return;
+            }
+        }
+        let details = self
+            .files
+            .iter()
+            .find(|r| r.entry.id == id)
+            .and_then(FileRow::details)
+            .cloned();
+        for kind in ContentKind::ALL {
+            self.contents.remove(&(id.to_owned(), kind));
+            self.downloads.remove(&(id.to_owned(), kind));
+            if details.as_ref().is_none_or(|d| kind.available_in(d)) {
+                self.download_in(ctx, id, kind, Pool::Foreground, true);
+            }
+        }
+        self.notice = Some(Ok(format!("Downloading “{}” again", meta.name)));
+    }
+
+    /// Starts downloading `kind` of `id`; unless `force`, not when it is saved already.
+    fn download_in(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+        kind: ContentKind,
+        pool: Pool,
+        force: bool,
+    ) -> Start {
         let key = (id.to_owned(), kind);
         if self.downloads.get(&key) == Some(&Loadable::Loading) {
-            return;
+            return Start::Running;
+        }
+        if !force && self.is_saved(id, kind) {
+            return Start::Saved;
         }
         let row = self.files.iter().find(|r| r.entry.id == id);
         if let Some(details) = row.and_then(FileRow::details)
@@ -711,19 +837,13 @@ impl PlinxApp {
                 key,
                 Loadable::Failed(format!("no {kind} for this recording")),
             );
-            return;
+            return Start::Started;
         }
-        let name = row.map_or(id, FileRow::name);
-        let dir = self.library.note_dir_for(id, name, &self.target_folder);
+        let meta = self.note_meta(id);
+        let dir = self
+            .library
+            .note_dir_for(id, &meta.name, &self.target_folder);
         let root = self.library.root().to_owned();
-        let details = row.and_then(FileRow::details);
-        let meta = NoteMeta {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            created_at: details.map(|d| d.created_at.clone()).unwrap_or_default(),
-            start_at: details.map(|d| d.start_at.clone()).unwrap_or_default(),
-            duration: details.map(|d| d.duration.clone()).unwrap_or_default(),
-        };
         // What was fetched from Plaud to be shown, unless it was read from the note.
         let cached = match self.contents.get(&key) {
             Some(Loadable::Ready(text)) if self.saved_file(id, kind).is_none() => {
@@ -743,6 +863,7 @@ impl PlinxApp {
                 result,
             }
         });
+        Start::Started
     }
 
     fn poll(&mut self, ctx: &Context) {
@@ -806,8 +927,12 @@ impl PlinxApp {
                     self.downloads.insert((id, kind), result.into());
                 }
                 Msg::Agent { run, event } if self.is_current_run(run) => self.add_event(event),
-                Msg::AgentDone { run, result } if self.is_current_run(run) => {
-                    self.agent_done(result);
+                Msg::AgentDone {
+                    run,
+                    result,
+                    session,
+                } if self.is_current_run(run) => {
+                    self.agent_done(result, session);
                 }
                 Msg::Agent { .. } | Msg::AgentDone { .. } => {} // from a request given up
             }
@@ -855,24 +980,48 @@ impl PlinxApp {
         }
     }
 
-    fn agent_done(&mut self, result: Result<String>) {
+    fn agent_done(&mut self, result: Result<String>, session: Option<Box<dyn Session>>) {
         let Some(run) = self.agent_run.take() else {
             return;
         };
-        self.notice = Some(match (&run.job, &result) {
+        if let AgentJob::Review { id } = &run.job {
+            // Shown again from the file, which Claude may have corrected.
+            self.contents.remove(&(id.clone(), ContentKind::Summary));
+        }
+        let asked = result.as_deref().is_ok_and(prompts::asks_questions);
+        let notice = match (&run.job, &result) {
             (_, Err(e)) => Err(format!("Claude: {e}")),
-            (AgentJob::Review { id }, Ok(_)) => {
-                // Shown again from the corrected file.
-                self.contents.remove(&(id.clone(), ContentKind::Summary));
-                let name = self.recording_name(id);
-                Ok(format!("Claude checked the summary of “{name}”"))
-            }
+            _ if asked => Ok("Claude has questions: answer them in the Claude panel".to_owned()),
+            (AgentJob::Review { id }, Ok(_)) => Ok(format!(
+                "Claude checked the summary of “{}”",
+                self.recording_name(id)
+            )),
             (AgentJob::Projects, Ok(_)) => Ok(format!(
                 "Claude updated the project notes in {}",
                 self.library.root().join(PROJECTS_DIR).display()
             )),
-        });
+            (AgentJob::Chat, Ok(_)) => Ok("Claude answered".to_owned()),
+        };
+        self.notice = Some(notice);
+        // A cancelled turn leaves the conversation open; any other failure ends it.
+        let alive =
+            session.is_some() && result.as_ref().map_or_else(|e| e == "cancelled", |_| true);
         self.conversation.push(Entry::Done(result));
+        match &mut self.open_conversation {
+            Some(open) if alive => {
+                open.session = session;
+                open.turns += 1;
+                open.asked = asked;
+            }
+            _ => self.end_conversation(),
+        }
+    }
+
+    /// Stops the agent of the open conversation; the next message starts a new one.
+    pub fn end_conversation(&mut self) {
+        if self.agent_run.is_none() && self.open_conversation.take().is_some() {
+            self.conversation.push(Entry::Ended);
+        }
     }
 
     fn recording_name(&self, id: &str) -> String {
@@ -918,7 +1067,8 @@ impl PlinxApp {
             return;
         }
         let name = self.recording_name(id);
-        let sandbox = Sandbox::new(&root, &[&note_dir.join(SUMMARY_FILE)]);
+        let writable = [&note_dir.join(SUMMARY_FILE), Path::new(KNOWLEDGE_FILE)];
+        let sandbox = Sandbox::new(&root, &writable);
         let prompt = prompts::review_summary(sandbox.root(), &note_dir, &name);
         let title = format!("Check the summary of “{name}”");
         let job = AgentJob::Review { id: id.to_owned() };
@@ -948,13 +1098,15 @@ impl PlinxApp {
             self.notice = Some(Err(why));
             return;
         }
-        let sandbox = Sandbox::new(&root, &[Path::new(PROJECTS_DIR)]);
+        let sandbox = Sandbox::new(&root, &[Path::new(PROJECTS_DIR), Path::new(KNOWLEDGE_FILE)]);
         let prompt = prompts::update_projects(sandbox.root());
         let title = "Update the project notes".to_owned();
         self.start_agent(ctx, AgentJob::Projects, title, prompt, sandbox, None);
     }
 
-    /// Runs a request on the agent executor; its answer is saved to `answer_file` if given.
+    /// Starts a conversation for `job` with `prompt`, in a new session of the agent that
+    /// may touch what `sandbox` allows; Claude's answers are kept in `answer_file` if given.
+    /// The conversation open before is ended.
     fn start_agent(
         &mut self,
         ctx: &Context,
@@ -964,45 +1116,109 @@ impl PlinxApp {
         sandbox: Sandbox,
         answer_file: Option<PathBuf>,
     ) {
-        let Some(assistant) = self.assistant.clone() else {
+        if self.assistant.is_none() || self.agent_run.is_some() {
+            return;
+        }
+        self.end_conversation();
+        self.conversation.push(Entry::Request {
+            title,
+            prompt: prompt.clone(),
+        });
+        self.open_conversation = Some(Conversation {
+            job,
+            session: None,
+            answer_file,
+            turns: 0,
+            asked: false,
+        });
+        let model = Some(self.agent_model.clone()).filter(|m| !m.is_empty());
+        self.spawn_turn(ctx, prompt, Some(SessionConfig { sandbox, model }));
+    }
+
+    /// Sends `prompt` in the open conversation, on the agent executor; with `start`, in a
+    /// new session started with it.
+    fn spawn_turn(&mut self, ctx: &Context, prompt: String, start: Option<SessionConfig>) {
+        let (Some(assistant), Some(open)) = (self.assistant.clone(), &mut self.open_conversation)
+        else {
             return;
         };
+        let session = open.session.take();
+        let (answer_file, first) = (open.answer_file.clone(), open.turns == 0);
         self.runs += 1;
         let run = self.runs;
         let cancel = Arc::new(AtomicBool::new(false));
         self.agent_run = Some(AgentRun {
             number: run,
-            job,
+            job: open.job.clone(),
             cancel: Arc::clone(&cancel),
         });
-        self.conversation.push(Entry::Request {
-            title,
-            prompt: prompt.clone(),
-        });
         self.conversation_open = true;
-        let model = Some(self.agent_model.clone()).filter(|m| !m.is_empty());
-        let task = Task {
-            prompt,
-            sandbox,
-            model,
-            cancel,
-        };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.agent.spawn(Box::new(move || {
             let mut on_event = |event| {
                 let _ = tx.send(Msg::Agent { run, event });
                 ctx.request_repaint();
             };
-            let result = assistant.run(&task, &mut on_event).and_then(|answer| {
+            let started = match (session, start) {
+                (Some(session), _) => Ok(session),
+                (None, Some(config)) => assistant.start(config, &mut on_event),
+                (None, None) => Err("the conversation is over".to_owned()),
+            };
+            let (session, result) = match started {
+                Ok(mut session) => {
+                    let result = session.prompt(&prompt, &cancel, &mut on_event);
+                    (Some(session), result)
+                }
+                Err(e) => (None, Err(e)),
+            };
+            let result = result.and_then(|answer| {
                 if let Some(path) = answer_file {
-                    std::fs::write(&path, format!("{answer}\n"))
-                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                    keep_answer(&path, &answer, first)?;
                 }
                 Ok(answer)
             });
-            let _ = tx.send(Msg::AgentDone { run, result });
+            let _ = tx.send(Msg::AgentDone {
+                run,
+                result,
+                session,
+            });
             ctx.request_repaint();
         }));
+    }
+
+    /// Sends what the user typed to Claude: in the open conversation (with a reminder to
+    /// keep the answers when Claude asked questions), or in a new conversation about the
+    /// notes.
+    pub fn send_message(&mut self, ctx: &Context, message: &str) {
+        let message = message.trim();
+        if message.is_empty() || self.agent_run.is_some() {
+            return;
+        }
+        if self.assistant.is_none() {
+            self.notice = Some(Err(
+                "Set the Claude agent in File > Parameters… first".to_owned()
+            ));
+            return;
+        }
+        let root = self.library.root().to_owned();
+        if let Some(open) = &self.open_conversation {
+            let prompt = if open.asked {
+                prompts::answers(&root.canonicalize().unwrap_or(root), message)
+            } else {
+                message.to_owned()
+            };
+            self.conversation.push(Entry::User(prompt.clone()));
+            self.spawn_turn(ctx, prompt, None);
+            return;
+        }
+        if !root.is_dir() {
+            self.notice = Some(Err(format!("{} does not exist", root.display())));
+            return;
+        }
+        let sandbox = Sandbox::new(&root, &[Path::new(KNOWLEDGE_FILE)]);
+        let prompt = prompts::chat(sandbox.root(), message);
+        let title = "Conversation about the notes".to_owned();
+        self.start_agent(ctx, AgentJob::Chat, title, prompt, sandbox, None);
     }
 
     /// Asks Claude to stop.
@@ -1066,7 +1282,7 @@ impl PlinxApp {
             ))),
         };
         for (id, kind) in todo {
-            self.download_in(ctx, &id, kind, Pool::Sync);
+            self.download_in(ctx, &id, kind, Pool::Sync, false);
         }
     }
 
@@ -1169,16 +1385,27 @@ impl PlinxApp {
                 if ui.button("Cancel").clicked() {
                     self.cancel_agent();
                 }
-            } else if !self.conversation.is_empty() && ui.button("Clear").clicked() {
-                self.conversation.clear();
+            } else {
+                if self.open_conversation.is_some() && ui.button("End conversation").clicked() {
+                    self.end_conversation();
+                }
+                if !self.conversation.is_empty() && ui.button("Clear").clicked() {
+                    self.conversation.clear();
+                }
             }
         });
         ui.separator();
         if self.assistant.is_none() {
             ui.label("No Claude agent: set one in File > Parameters….");
         } else if self.conversation.is_empty() {
-            ui.label("Use the Claude menu, or “Check summary with Claude” on a saved note.");
+            ui.label(
+                "Ask Claude about your notes below, or use the Claude menu, or “Check summary \
+                 with Claude” on a saved note.",
+            );
         }
+        Panel::bottom("message")
+            .resizable(false)
+            .show(ui, |ui| self.message_box(ui));
         let root = self.library.root().to_owned();
         let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
         let show_path = |path: &Path| {
@@ -1258,15 +1485,66 @@ impl PlinxApp {
                                 );
                             }
                         },
+                        Entry::User(text) => {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("You:").strong());
+                            ui.label(text);
+                        }
                         Entry::Done(Ok(_)) => {
                             ui.label(RichText::new("Done.").strong());
                         }
                         Entry::Done(Err(e)) => {
                             ui.colored_label(error, format!("Failed: {e}"));
                         }
+                        Entry::Ended => {
+                            ui.label(RichText::new("Conversation ended.").weak());
+                        }
                     }
                 }
             });
+    }
+
+    /// Where the user writes to Claude.
+    fn message_box(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        let open = self.open_conversation.as_ref();
+        if open.is_some_and(|c| c.asked) && self.agent_run.is_none() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Claude has questions: answer them here. Your answers are kept in CLAUDE.md.",
+            );
+        }
+        let hint = if open.is_some() {
+            "Answer Claude, or tell it more…"
+        } else {
+            "Ask Claude about your notes…"
+        };
+        let label = ui.label("Message to Claude:");
+        let edit = ui
+            .add(
+                TextEdit::multiline(&mut self.message_input)
+                    .hint_text(hint)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(label.id);
+        let ready = self.assistant.is_some() && self.agent_run.is_none();
+        let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter);
+        let typed_send = edit.has_focus() && ui.input_mut(|i| i.consume_shortcut(&shortcut));
+        ui.horizontal(|ui| {
+            let send = ui
+                .add_enabled(
+                    ready && !self.message_input.trim().is_empty(),
+                    egui::Button::new("Send").shortcut_text(ui.ctx().format_shortcut(&shortcut)),
+                )
+                .clicked();
+            if (send || typed_send) && ready {
+                let message = std::mem::take(&mut self.message_input);
+                let ctx = ui.ctx().clone();
+                self.send_message(&ctx, &message);
+            }
+        });
+        ui.add_space(4.0);
     }
 
     fn parameters_dialog(&mut self, ctx: &Context) {
@@ -1507,10 +1785,16 @@ impl PlinxApp {
             if !requested.is_empty() {
                 let ctx = ui.ctx().clone();
                 let ids: Vec<String> = self.checked.iter().cloned().collect();
+                let mut skipped = 0;
                 for id in &ids {
                     for &kind in &requested {
-                        self.start_download(&ctx, id, kind);
+                        skipped += usize::from(self.start_download(&ctx, id, kind));
                     }
+                }
+                if skipped > 0 {
+                    self.notice = Some(Ok(format!(
+                        "Skipped {skipped} file(s) already saved (“Download again” replaces them)"
+                    )));
                 }
             }
             self.download_status(ui);
@@ -1586,6 +1870,7 @@ impl PlinxApp {
         });
         ui.separator();
 
+        let mut to_sync = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if visible.is_empty() && self.listing == Loadable::Ready(()) {
                 ui.label(if self.files.is_empty() {
@@ -1610,6 +1895,29 @@ impl PlinxApp {
                             self.checked.remove(id);
                         }
                     }
+                    let states = ContentKind::ALL.map(|k| self.downloads.get(&(id.clone(), k)));
+                    if states.contains(&Some(&Loadable::Loading)) {
+                        ui.spinner();
+                    } else {
+                        let errors: Vec<&str> = states
+                            .iter()
+                            .filter_map(|s| match s {
+                                Some(Loadable::Failed(e)) => Some(e.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        let mut icon = RichText::new(SYNC_ICON).monospace();
+                        let hover = if errors.is_empty() {
+                            "Download everything of this recording again".to_owned()
+                        } else {
+                            icon = icon.color(ui.visuals().error_fg_color);
+                            format!("Retry: {}", errors.join("; "))
+                        };
+                        let button = egui::Button::new(icon).small().frame(false);
+                        if ui.add(button).on_hover_text(hover).clicked() {
+                            to_sync = Some(id.clone());
+                        }
+                    }
                     ui.vertical(|ui| {
                         let is_current = self.current.as_ref() == Some(id);
                         if ui
@@ -1628,6 +1936,10 @@ impl PlinxApp {
                 ui.add_space(2.0);
             }
         });
+        if let Some(id) = to_sync {
+            let ctx = ui.ctx().clone();
+            self.sync_recording(&ctx, &id);
+        }
     }
 
     fn detail_view(&mut self, ui: &mut Ui) {
@@ -1660,19 +1972,42 @@ impl PlinxApp {
 
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
+            let mut missing = 0;
             for kind in ContentKind::ALL {
                 let available = details.as_ref().is_none_or(|d| kind.available_in(d));
-                if ui
-                    .add_enabled(available, egui::Button::new(format!("Download {kind}")))
-                    .clicked()
-                {
+                let saved = self.is_saved(&id, kind);
+                missing += usize::from(available && !saved);
+                let button = ui
+                    .add_enabled(
+                        available && !saved,
+                        egui::Button::new(format!("Download {kind}")),
+                    )
+                    .on_disabled_hover_text(if saved {
+                        format!("The {kind} is saved already")
+                    } else {
+                        format!("No {kind} for this recording")
+                    });
+                if button.clicked() {
                     self.start_download(&ctx, &id, kind);
                 }
             }
-            if ui.button("Download all 3").clicked() {
+            if ui
+                .add_enabled(missing > 0, egui::Button::new("Download all 3"))
+                .on_disabled_hover_text("Everything is saved already")
+                .clicked()
+            {
                 for kind in ContentKind::ALL {
                     self.start_download(&ctx, &id, kind);
                 }
+            }
+            let downloading = self.is_downloading(&id);
+            let label = (RichText::new(SYNC_ICON).monospace(), "Download again");
+            if ui
+                .add_enabled(!downloading, egui::Button::new(label))
+                .on_hover_text("Download everything of this recording again, over what is saved")
+                .clicked()
+            {
+                self.sync_recording(&ctx, &id);
             }
         });
         ui.horizontal_wrapped(|ui| match self.library.note(&id) {
@@ -1867,6 +2202,18 @@ fn summary_for_display(markdown: &str) -> String {
         .filter(|l| !l.trim_start().starts_with("[](plaud://"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Keeps Claude's `answer` in `path`: over what is there for the first answer of a
+/// conversation, after it for the next ones.
+fn keep_answer(path: &Path, answer: &str, first: bool) -> Result<()> {
+    let text = if first {
+        format!("{answer}\n")
+    } else {
+        let before = std::fs::read_to_string(path).unwrap_or_default();
+        format!("{before}\n---\n\n{answer}\n")
+    };
+    std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Saves one piece of content into the note folder `dir`, creating the note if needed.

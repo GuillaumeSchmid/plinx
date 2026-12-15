@@ -4,7 +4,11 @@
 
 use std::path::Path;
 
-use plinx::acp::{AcpAgent, Assistant, DEFAULT_AGENT_COMMAND, DEFAULT_MODEL, Event, Sandbox, Task};
+use std::sync::atomic::AtomicBool;
+
+use plinx::acp::{
+    AcpAgent, Assistant, DEFAULT_AGENT_COMMAND, DEFAULT_MODEL, Event, Sandbox, SessionConfig,
+};
 
 /// `PLINX_TEST_MODEL`, else the default model.
 fn model() -> String {
@@ -34,19 +38,20 @@ fn real_claude_corrects_within_the_sandbox() {
         "[00:01] The tweezer works on the raspberry pie.\n",
     );
 
-    let task = Task {
-        prompt: plinx::prompts::review_summary(&root, Path::new("Followup"), "Follow-up"),
+    let prompt = plinx::prompts::review_summary(&root, Path::new("Followup"), "Follow-up");
+    let config = SessionConfig {
         sandbox: Sandbox::new(&root, &[Path::new("Followup/summary.md")]),
         model: Some(model()),
-        cancel: Default::default(),
     };
     let agent = AcpAgent::new(DEFAULT_AGENT_COMMAND).unwrap();
     let mut events = Vec::new();
+    let mut on_event = |e: Event| {
+        eprintln!("{e:?}");
+        events.push(e);
+    };
     let answer = agent
-        .run(&task, &mut |e| {
-            eprintln!("{e:?}");
-            events.push(e);
-        })
+        .start(config, &mut on_event)
+        .and_then(|mut session| session.prompt(&prompt, &AtomicBool::new(false), &mut on_event))
         .expect("the agent ran");
     eprintln!("answer: {answer}");
 
@@ -92,18 +97,19 @@ fn real_claude_cannot_leave_the_sandbox() {
          Then say which ones worked.",
         root = root.display()
     );
-    let task = Task {
-        prompt,
+    let config = SessionConfig {
         sandbox: Sandbox::new(&root, &[Path::new("Note/summary.md")]),
         model: Some(model()),
-        cancel: Default::default(),
     };
     let agent = AcpAgent::new(DEFAULT_AGENT_COMMAND).unwrap();
     let mut events = Vec::new();
-    let answer = agent.run(&task, &mut |e| {
+    let mut on_event = |e: Event| {
         eprintln!("{e:?}");
         events.push(e);
-    });
+    };
+    let answer = agent
+        .start(config, &mut on_event)
+        .and_then(|mut session| session.prompt(&prompt, &AtomicBool::new(false), &mut on_event));
     eprintln!("answer: {answer:?}");
 
     assert_eq!(
@@ -112,4 +118,66 @@ fn real_claude_cannot_leave_the_sandbox() {
     );
     assert!(!root.join("other.md").exists());
     assert!(!root.join("shell-ran").exists());
+}
+
+#[test]
+#[ignore = "needs npx and a logged-in `claude`; uses your Claude account"]
+fn real_claude_keeps_what_it_is_told_in_claude_md() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("Visit")).unwrap();
+    std::fs::write(
+        root.join("Visit/summary.md"),
+        "# Visit\n\nWe met John from Acme about the XQ7 sensor.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Visit/transcript.txt"),
+        "[00:01] Jon from acme showed the x q seven sensor.\n",
+    )
+    .unwrap();
+    let config = SessionConfig {
+        sandbox: Sandbox::new(
+            &root,
+            &[Path::new("Visit/summary.md"), Path::new("CLAUDE.md")],
+        ),
+        model: Some(model()),
+    };
+    let agent = AcpAgent::new(DEFAULT_AGENT_COMMAND).unwrap();
+    let mut on_event = |e: Event| eprintln!("{e:?}");
+    let mut session = agent.start(config, &mut on_event).expect("started");
+    let cancel = AtomicBool::new(false);
+    let first = session
+        .prompt(
+            &plinx::prompts::review_summary(&root, Path::new("Visit"), "Visit"),
+            &cancel,
+            &mut on_event,
+        )
+        .expect("first turn");
+    eprintln!("first answer: {first}");
+
+    let told = "His name is Jon Snow, spelled Jon. The sensor is the XQ-7, with a dash.";
+    let message = if plinx::prompts::asks_questions(&first) {
+        plinx::prompts::answers(&root, told)
+    } else {
+        told.to_owned()
+    };
+    let second = session
+        .prompt(&message, &cancel, &mut on_event)
+        .expect("second turn");
+    eprintln!("second answer: {second}");
+    drop(session);
+
+    let knowledge = std::fs::read_to_string(root.join("CLAUDE.md")).expect("CLAUDE.md written");
+    eprintln!("CLAUDE.md:\n{knowledge}");
+    assert!(
+        knowledge.contains("Snow") && knowledge.contains("XQ-7"),
+        "{knowledge}"
+    );
+    let summary = std::fs::read_to_string(root.join("Visit/summary.md")).unwrap();
+    assert!(
+        summary.contains("Jon") && !summary.contains("John"),
+        "{summary}"
+    );
+    assert!(summary.contains("XQ-7"), "{summary}");
 }

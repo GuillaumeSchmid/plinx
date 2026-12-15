@@ -22,6 +22,9 @@ pub const TRANSCRIPT_FILE: &str = "transcript.txt";
 pub const ORIGINAL_SUMMARY_FILE: &str = "summary.original.md";
 /// What Claude corrected in the summary.
 pub const REVIEW_FILE: &str = "review.md";
+/// At the root: what the user taught Claude about the notes (people, spellings, ...),
+/// kept up to date by Claude.
+pub const KNOWLEDGE_FILE: &str = "CLAUDE.md";
 /// The folder at the root where Claude writes the state of the projects, one file per
 /// subject. It is not a subfolder for notes.
 pub const PROJECTS_DIR: &str = "notes";
@@ -237,10 +240,15 @@ pub fn read_meta(dir: &Path) -> Option<NoteMeta> {
 
 /// Writes `metadata.json` in `dir`, unless one is already there.
 pub fn write_meta_if_missing(dir: &Path, meta: &NoteMeta) -> Result<()> {
-    let path = dir.join(METADATA_FILE);
-    if path.exists() {
+    if dir.join(METADATA_FILE).exists() {
         return Ok(());
     }
+    write_meta(dir, meta)
+}
+
+/// Writes `metadata.json` in `dir`, over the one there.
+pub fn write_meta(dir: &Path, meta: &NoteMeta) -> Result<()> {
+    let path = dir.join(METADATA_FILE);
     let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     fs::write(&path, json + "\n").map_err(|e| format!("cannot write {}: {e}", path.display()))
 }

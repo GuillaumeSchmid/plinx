@@ -1,13 +1,14 @@
 //! UI tests driven by egui_kittest, against an in-memory Plaud backend.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use egui::accesskit::{Role, Toggled};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use plinx::PlinxApp;
-use plinx::acp::{Assistant, Event, Task};
+use plinx::acp::{Assistant, Event, Sandbox, Session, SessionConfig};
 use plinx::app::{Entry, Loadable};
 use plinx::plaud::{Backend, ContentKind, FileDetails, FileEntry, Result};
 use tempfile::TempDir;
@@ -674,22 +675,61 @@ fn startup_download_can_be_turned_off() {
     assert!(!notes.join("Newest meeting").exists());
 }
 
-/// Claude, as a script.
-type Script = dyn Fn(&Task, &mut dyn FnMut(Event)) -> Result<String> + Send + Sync;
+/// One message to the mock Claude.
+struct Turn<'a> {
+    /// 1 for the first message of a session.
+    number: usize,
+    prompt: &'a str,
+    sandbox: &'a Sandbox,
+}
 
-struct MockAssistant(Box<Script>);
+/// Claude, as a script.
+type Script = dyn Fn(&Turn, &mut dyn FnMut(Event)) -> Result<String> + Send + Sync;
+
+struct MockAssistant(Arc<Script>);
 
 impl MockAssistant {
     fn new(
-        script: impl Fn(&Task, &mut dyn FnMut(Event)) -> Result<String> + Send + Sync + 'static,
+        script: impl Fn(&Turn, &mut dyn FnMut(Event)) -> Result<String> + Send + Sync + 'static,
     ) -> Self {
-        Self(Box::new(script))
+        Self(Arc::new(script))
     }
 }
 
 impl Assistant for MockAssistant {
-    fn run(&self, task: &Task, on_event: &mut dyn FnMut(Event)) -> Result<String> {
-        (self.0)(task, on_event)
+    fn start(
+        &self,
+        config: SessionConfig,
+        _on_event: &mut dyn FnMut(Event),
+    ) -> Result<Box<dyn Session>> {
+        Ok(Box::new(MockSession {
+            script: Arc::clone(&self.0),
+            sandbox: config.sandbox,
+            turns: 0,
+        }))
+    }
+}
+
+struct MockSession {
+    script: Arc<Script>,
+    sandbox: Sandbox,
+    turns: usize,
+}
+
+impl Session for MockSession {
+    fn prompt(
+        &mut self,
+        prompt: &str,
+        _cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<String> {
+        self.turns += 1;
+        let turn = Turn {
+            number: self.turns,
+            prompt,
+            sandbox: &self.sandbox,
+        };
+        (self.script)(&turn, on_event)
     }
 }
 
@@ -772,8 +812,16 @@ fn claude_corrects_a_summary() {
     assert_eq!(conversation.len(), 6, "{conversation:#?}");
     assert!(!harness.state().agent_busy());
 
-    // A new download of the summary keeps Claude's corrections.
-    harness.get_by_label("Download summary").click();
+    // Not downloaded again while the conversation about it is open.
+    harness.get_by_label_contains("Download again").click();
+    harness.run();
+    harness.get_by_label("Claude is checking this recording (end the conversation first)");
+    assert_eq!(read("summary.original.md"), "# Saved earlier\n");
+
+    // Then, downloading it again keeps Claude's corrections.
+    harness.get_by_label("End conversation").click();
+    harness.run();
+    harness.get_by_label_contains("Download again").click();
     harness.run();
     assert_eq!(read("summary.md"), "# Saved later\n");
     assert_eq!(read("summary.original.md"), "# Old summary\n");
@@ -832,10 +880,13 @@ fn claude_failure_is_shown() {
     harness.get_by_label("Check summary with Claude").click();
     harness.run();
     harness.get_by_label("Failed: Claude is not logged in");
+    // The failure ends the conversation.
+    let conversation = harness.state().conversation();
     assert!(matches!(
-        harness.state().conversation().last(),
-        Some(Entry::Done(Err(_)))
+        conversation[conversation.len() - 2..],
+        [Entry::Done(Err(_)), Entry::Ended]
     ));
+    assert!(!harness.state().conversation_is_open());
     // The summary is untouched.
     assert_eq!(
         std::fs::read_to_string(root.path().join("Old/summary.md")).unwrap(),
@@ -940,4 +991,217 @@ fn claude_agent_is_set_in_parameters() {
             .accesskit_node()
             .is_disabled()
     );
+}
+
+#[test]
+fn saved_data_is_not_downloaded_again() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Old", "f_a"); // its summary is saved
+    let mut harness =
+        harness_with(PlinxApp::new_inline(MockBackend::sample()).with_notes_root(root.path()));
+
+    harness.get_by_label("Select all").click();
+    harness.run();
+    harness.get_by_label("Summaries").click();
+    harness.run();
+    let summary = root.path().join("Old/summary.md");
+    assert_eq!(
+        std::fs::read_to_string(&summary).unwrap(),
+        "# Saved earlier\n"
+    );
+    assert!(
+        harness
+            .state()
+            .download_state("f_a", ContentKind::Summary)
+            .is_none()
+    );
+    harness.get_by_label_contains("Skipped 1 file(s) already saved");
+    harness.get_by_label("1 saved"); // f_c; f_b has no summary
+    harness.get_by_label("1 failed");
+
+    // In the details, what is saved cannot be downloaded again, the rest can.
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    let disabled = |harness: &Harness<'static, PlinxApp>, label: &str| {
+        harness.get_by_label(label).accesskit_node().is_disabled()
+    };
+    assert!(disabled(&harness, "Download summary"));
+    assert!(!disabled(&harness, "Download audio"));
+    harness.get_by_label("Download all 3").click();
+    harness.run();
+    assert!(root.path().join("Old/audio.ogg").is_file());
+    assert!(root.path().join("Old/transcript.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(&summary).unwrap(),
+        "# Saved earlier\n"
+    );
+    assert!(disabled(&harness, "Download all 3"));
+}
+
+#[test]
+fn sync_downloads_a_recording_again() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Old", "f_a");
+    let mut harness =
+        harness_with(PlinxApp::new_inline(MockBackend::sample()).with_notes_root(root.path()));
+
+    // One sync button per row, in list order: newest, middle, oldest.
+    let buttons: Vec<_> = harness.get_all_by_label("↻").collect();
+    assert_eq!(buttons.len(), 3);
+    buttons[2].click();
+    harness.run();
+
+    let note = root.path().join("Old");
+    let read = |f: &str| std::fs::read_to_string(note.join(f)).unwrap();
+    assert_eq!(read("summary.md"), "# Old summary\n"); // replaced
+    assert_eq!(read("audio.ogg"), "audio of f_a");
+    assert!(read("transcript.txt").contains("f_a"));
+    let meta = read("metadata.json"); // refreshed from the details
+    assert!(
+        meta.contains("Oldest meeting") && meta.contains("2026-11-10T08:30:00.000Z"),
+        "{meta}"
+    );
+    assert_eq!(read("id.txt"), "f_a\n");
+    harness.get_by_label("Downloading “Oldest meeting” again");
+    harness.get_by_label("3 saved");
+    // Nothing else was downloaded.
+    assert!(!root.path().join("Newest meeting").exists());
+
+    // The same from the details, for a recording without a summary.
+    harness.get_by_label("Middle meeting").click();
+    harness.run();
+    harness.get_by_label_contains("Download again").click();
+    harness.run();
+    let middle = root.path().join("Middle meeting");
+    assert!(middle.join("audio.ogg").is_file() && middle.join("transcript.txt").is_file());
+    assert!(!middle.join("summary.md").exists());
+    harness.get_by_label("5 saved");
+    assert!(harness.query_by_label_contains("failed").is_none());
+}
+
+/// Types `text` to Claude and sends it.
+fn send_to_claude(harness: &mut Harness<'static, PlinxApp>, text: &str) {
+    harness.get_by_label("Message to Claude:").focus();
+    harness.run();
+    harness.get_by_label("Message to Claude:").type_text(text);
+    harness.run();
+    harness
+        .get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Send")))
+        .click();
+    harness.run();
+}
+
+#[test]
+fn claude_asks_and_the_answers_are_kept() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Old", "f_a");
+    let base = root.path().canonicalize().unwrap();
+    let knowledge = base.join("CLAUDE.md");
+    let question = "Nothing fixed yet.\n\n## Questions\n1. Is it “Tweezer”?";
+    let claude = MockAssistant::new(move |turn, on_event| match turn.number {
+        1 => {
+            assert!(turn.sandbox.can_write(&knowledge));
+            assert!(turn.prompt.contains(&knowledge.display().to_string()));
+            on_event(Event::Text(question.into()));
+            Ok(question.into())
+        }
+        // The same session: Claude remembers its question.
+        2 => {
+            assert!(turn.prompt.starts_with("Yes, Tweezer."), "{}", turn.prompt);
+            assert!(
+                turn.prompt.contains("CLAUDE.md"),
+                "a reminder to keep the answers"
+            );
+            std::fs::write(&knowledge, "# Terms and spellings\n\n- Tweezer\n").unwrap();
+            std::fs::write(base.join("Old/summary.md"), "# Tweezer\n").unwrap();
+            on_event(Event::Text("Recorded it.".into()));
+            Ok("Recorded it.".into())
+        }
+        n => panic!("unexpected turn {n}"),
+    });
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(root.path())
+        .with_assistant(claude);
+    let mut harness = harness_with(app);
+
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    harness.get_by_label("Check summary with Claude").click();
+    harness.run();
+    harness.get_by_label("Claude has questions: answer them in the Claude panel");
+    harness.get_by_label(
+        "Claude has questions: answer them here. Your answers are kept in CLAUDE.md.",
+    );
+    assert!(harness.state().conversation_is_open());
+
+    send_to_claude(&mut harness, "Yes, Tweezer.");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("CLAUDE.md")).unwrap(),
+        "# Terms and spellings\n\n- Tweezer\n"
+    );
+    harness.get_by_label("Tweezer"); // the summary, shown again from its file
+    let review = std::fs::read_to_string(root.path().join("Old/review.md")).unwrap();
+    assert!(
+        review.starts_with("Nothing fixed yet.") && review.ends_with("---\n\nRecorded it.\n"),
+        "{review}"
+    );
+    harness.get_by_label("You:");
+    assert!(
+        harness
+            .query_by_label_contains("Claude has questions")
+            .is_none()
+    );
+    assert!(
+        harness
+            .state()
+            .conversation()
+            .iter()
+            .any(|e| matches!(e, Entry::User(text) if text.starts_with("Yes, Tweezer.")))
+    );
+
+    harness.get_by_label("End conversation").click();
+    harness.run();
+    assert!(!harness.state().conversation_is_open());
+    harness.get_by_label("Conversation ended.");
+}
+
+#[test]
+fn chat_about_the_notes() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Old", "f_a");
+    let base = root.path().canonicalize().unwrap();
+    let turns: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let claude = {
+        let turns = Arc::clone(&turns);
+        MockAssistant::new(move |turn, on_event| {
+            turns.lock().unwrap().push(turn.number);
+            assert!(turn.sandbox.can_write(&base.join("CLAUDE.md")));
+            assert!(!turn.sandbox.can_write(&base.join("Old/summary.md")));
+            let answer = match turn.prompt {
+                "And who decided?" => "Alice did.",
+                p if p.ends_with("What did we decide?") => "To ship on Friday.",
+                p => panic!("unexpected prompt {p}"),
+            };
+            on_event(Event::Text(answer.into()));
+            Ok(answer.into())
+        })
+    };
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(root.path())
+        .with_assistant(claude);
+    let mut harness = harness_with(app);
+    harness.get_by_label("Claude conversation").click();
+    harness.run();
+
+    send_to_claude(&mut harness, "What did we decide?");
+    harness.get_by_label("Conversation about the notes");
+    harness.get_by_label("To ship on Friday.");
+    // A follow-up goes to the same session, as typed.
+    send_to_claude(&mut harness, "And who decided?");
+    harness.get_by_label("Alice did.");
+    harness.get_by_label("End conversation").click();
+    harness.run();
+    // The next message starts a new conversation.
+    send_to_claude(&mut harness, "What did we decide?");
+    assert_eq!(*turns.lock().unwrap(), [1, 2, 1]);
 }
