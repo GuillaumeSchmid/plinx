@@ -1,7 +1,7 @@
 //! UI tests driven by egui_kittest, against an in-memory Plaud backend.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use egui::accesskit::{Role, Toggled};
 use egui_kittest::Harness;
@@ -439,25 +439,56 @@ fn batch_move_of_selected_notes() {
     assert!(root.path().join("Done/Old").is_dir() && root.path().join("Done/Mid").is_dir());
 }
 
+/// Writes a config file whose notes root is `notes`, so tests never see the user's own.
+fn write_config(path: &Path, notes: &Path, download_all_at_start: bool) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let config = serde_json::json!({
+        "notes_root": notes,
+        "download_all_at_start": download_all_at_start,
+    });
+    std::fs::write(path, config.to_string()).unwrap();
+}
+
+/// Opens File > Parameters….
+fn open_parameters(harness: &mut Harness<'static, PlinxApp>) {
+    harness.get_by_label("File").click();
+    harness.run();
+    harness
+        .get_by(|n| {
+            n.role() == Role::Button && n.label().is_some_and(|l| l.contains("Parameters…"))
+        })
+        .click();
+    harness.run();
+    harness.get_by_label("Parameters");
+}
+
+/// Replaces the text of the parameters field labelled `label`.
+fn set_field(harness: &mut Harness<'static, PlinxApp>, label: &str, text: &str) {
+    harness.get_by_label(label).focus();
+    harness.run();
+    harness.key_combination_modifiers(egui::Modifiers::COMMAND, &[egui::Key::A]);
+    harness.run();
+    harness.key_press(egui::Key::Delete);
+    harness.run();
+    harness.get_by_label(label).type_text(text);
+    harness.run();
+}
+
 #[test]
-fn notes_root_is_saved_in_the_config_file() {
+fn notes_folder_is_set_in_parameters_and_saved() {
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("config/plinx.json");
     let notes = tmp.path().join("my notes");
     existing_note(&notes, "Team/Note", "f_b");
+    write_config(&config, &tmp.path().join("first notes"), false);
 
     let app = PlinxApp::new_inline(MockBackend::sample()).with_config_file(config.clone());
     let mut harness = harness_with(app);
-    harness.get_by_label("Notes root:").focus();
+    open_parameters(&mut harness);
+    set_field(&mut harness, "Notes folder:", &notes.display().to_string());
+    harness.get_by_label("OK").click();
     harness.run();
-    harness.key_combination_modifiers(egui::Modifiers::COMMAND, &[egui::Key::A]);
-    harness.run();
-    harness
-        .get_by_label("Notes root:")
-        .type_text(&notes.display().to_string());
-    harness.run();
-    harness.get_by_label("Use this root").click();
-    harness.run();
+    assert!(harness.query_by_label("Parameters").is_none());
     harness.get_by_label_contains("· saved in /Team");
     assert_eq!(harness.state().library().root(), notes);
 
@@ -466,4 +497,178 @@ fn notes_root_is_saved_in_the_config_file() {
     let reloaded = PlinxApp::new_inline(MockBackend::sample()).with_config_file(config);
     assert_eq!(reloaded.library().root(), notes);
     assert!(reloaded.library().note("f_b").is_some());
+}
+
+#[test]
+fn cancel_discards_parameters() {
+    let (mut harness, root) = harness(MockBackend::sample());
+    open_parameters(&mut harness);
+    set_field(&mut harness, "Notes folder:", "/somewhere/else");
+    set_field(&mut harness, "Plaud executable:", "/opt/plaud");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label("Parameters").is_none());
+    assert_eq!(harness.state().library().root(), root.path());
+    assert_eq!(harness.state().plaud_bin(), Path::new(""));
+
+    // Reopening shows the current settings again.
+    open_parameters(&mut harness);
+    let root_text = root.path().display().to_string();
+    assert_eq!(
+        harness
+            .get_by_label("Notes folder:")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some(root_text.as_str())
+    );
+}
+
+#[test]
+fn plaud_executable_is_set_in_parameters_and_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("plinx.json");
+    let program = tmp.path().join("bin/plaud");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+
+    // The factory gives the "new" executable one extra recording, to see it is used.
+    let made: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let factory = {
+        let made = Arc::clone(&made);
+        move |program: &Path| {
+            made.lock().unwrap().push(program.to_owned());
+            let mut backend = MockBackend::sample();
+            backend.recordings.push(Recording {
+                id: "f_new",
+                name: "From the other plaud",
+                start_at: "2026-12-12T10:00:00.000Z",
+                summary: None,
+            });
+            backend
+        }
+    };
+    write_config(&config, &tmp.path().join("notes"), false);
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_config_file(config.clone())
+        .with_backend_factory(factory.clone());
+    let mut harness = harness_with(app);
+    assert!(
+        made.lock().unwrap().is_empty(),
+        "nothing set: the given backend is kept"
+    );
+    harness.get_by_label("3 recordings");
+
+    // A path that leads nowhere is refused.
+    open_parameters(&mut harness);
+    set_field(&mut harness, "Plaud executable:", "/no/such/plaud");
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("/no/such/plaud is not a file");
+    assert!(made.lock().unwrap().is_empty());
+
+    set_field(
+        &mut harness,
+        "Plaud executable:",
+        &program.display().to_string(),
+    );
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(harness.query_by_label("Parameters").is_none());
+    assert_eq!(*made.lock().unwrap(), std::slice::from_ref(&program));
+    harness.get_by_label("From the other plaud");
+    harness.get_by_label("4 recordings");
+
+    // Saved, and used again at the next start.
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("bin/plaud"), "{saved}");
+    made.lock().unwrap().clear();
+    let _reloaded = PlinxApp::new_inline(MockBackend::sample())
+        .with_config_file(config)
+        .with_backend_factory(factory);
+    assert_eq!(*made.lock().unwrap(), [program]);
+}
+
+#[test]
+fn downloads_everything_missing_at_startup() {
+    let root = tempfile::tempdir().unwrap();
+    // f_a already has a note with its summary, but no id file yet.
+    existing_note(root.path(), "Archive/Old", "f_a");
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(root.path())
+        .with_download_all_at_start(true);
+    let harness = harness_with(app);
+
+    // f_b has no summary: audio and transcript only. f_a only lacked audio and transcript.
+    harness.get_by_label("7 saved");
+    harness.get_by_label_contains("Downloading 7 missing file(s) into");
+    let newest = root.path().join("Newest meeting");
+    let middle = root.path().join("Middle meeting");
+    let old = root.path().join("Archive/Old");
+    for file in ["audio.ogg", "summary.md", "transcript.txt", "metadata.json"] {
+        assert!(newest.join(file).is_file(), "{file}");
+    }
+    assert!(middle.join("audio.ogg").is_file() && !middle.join("summary.md").exists());
+    assert!(old.join("audio.ogg").is_file() && old.join("transcript.txt").is_file());
+    assert_eq!(
+        std::fs::read_to_string(old.join("summary.md")).unwrap(),
+        "# Saved earlier\n"
+    );
+    for (dir, id) in [(&newest, "f_c"), (&middle, "f_b"), (&old, "f_a")] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("id.txt")).unwrap(),
+            format!("{id}\n")
+        );
+    }
+}
+
+#[test]
+fn startup_download_waits_for_an_existing_notes_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("not yet");
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(&missing)
+        .with_download_all_at_start(true);
+    let mut harness = harness_with(app);
+    harness.get_by_label_contains("Not downloading all recordings:");
+    assert!(!missing.exists());
+
+    let notes = tmp.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    open_parameters(&mut harness);
+    set_field(&mut harness, "Notes folder:", &notes.display().to_string());
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("8 saved");
+    assert!(notes.join("Newest meeting/id.txt").is_file());
+}
+
+#[test]
+fn startup_download_can_be_turned_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("plinx.json");
+    let notes = tmp.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    write_config(&config, &notes, true);
+
+    let mut harness =
+        harness_with(PlinxApp::new_inline(MockBackend::sample()).with_config_file(config.clone()));
+    harness.get_by_label("8 saved");
+
+    open_parameters(&mut harness);
+    harness
+        .get_by_label("Download all recordings at startup")
+        .click();
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(saved["download_all_at_start"], false);
+
+    std::fs::remove_dir_all(notes.join("Newest meeting")).unwrap();
+    let harness =
+        harness_with(PlinxApp::new_inline(MockBackend::sample()).with_config_file(config));
+    assert!(harness.query_by_label_contains("missing file(s)").is_none());
+    assert!(!notes.join("Newest meeting").exists());
 }

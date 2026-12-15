@@ -13,6 +13,10 @@ pub struct Config {
     pub notes_root: PathBuf,
     /// Subfolder of the root where new notes go.
     pub target_folder: PathBuf,
+    /// The `plaud` executable to run; empty to find it automatically.
+    pub plaud_bin: PathBuf,
+    /// Whether to download everything not saved yet once the recordings are listed.
+    pub download_all_at_start: bool,
 }
 
 impl Default for Config {
@@ -20,6 +24,8 @@ impl Default for Config {
         Self {
             notes_root: default_notes_root(),
             target_folder: PathBuf::new(),
+            plaud_bin: PathBuf::new(),
+            download_all_at_start: true,
         }
     }
 }
@@ -78,9 +84,16 @@ mod tests {
         let config = Config {
             notes_root: "/data/notes".into(),
             target_folder: "Projects/X".into(),
+            plaud_bin: "/opt/plaud/bin/plaud".into(),
+            download_all_at_start: false,
         };
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
+        // Settings missing from an older file get their default.
+        std::fs::write(&path, r#"{"notes_root": "/n"}"#).unwrap();
+        let old = Config::load(&path);
+        assert_eq!(old.plaud_bin, PathBuf::new());
+        assert!(old.download_all_at_start);
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(Config::load(&path), Config::default());
     }

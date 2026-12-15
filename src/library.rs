@@ -1,7 +1,7 @@
 //! Downloaded notes on disk, organized in subfolders of a root folder.
 //!
 //! A note is a folder holding a `metadata.json` with the recording id, next to
-//! `summary.md`, `transcript.txt` and `audio.<ext>`. Every other folder under the
+//! `id.txt` (the id alone), `summary.md`, `transcript.txt` and `audio.<ext>`. Every other folder under the
 //! root is a subfolder that can hold notes and further subfolders. Notes are
 //! found by their metadata, so they can also be moved around by hand.
 
@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::plaud::{ContentKind, Result, sanitize_file_name};
 
 pub const METADATA_FILE: &str = "metadata.json";
+/// The recording id alone, for scripts and people. Notes are recognized by their metadata.
+pub const ID_FILE: &str = "id.txt";
 pub const SUMMARY_FILE: &str = "summary.md";
 pub const TRANSCRIPT_FILE: &str = "transcript.txt";
 /// Audio is saved as `audio.<ext>`, the extension depending on the source.
@@ -230,6 +232,15 @@ pub fn write_meta_if_missing(dir: &Path, meta: &NoteMeta) -> Result<()> {
     }
     let json = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     fs::write(&path, json + "\n").map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Writes `id.txt` in `dir`, unless one is already there.
+pub fn write_id_if_missing(dir: &Path, id: &str) -> Result<()> {
+    let path = dir.join(ID_FILE);
+    if path.exists() {
+        return Ok(());
+    }
+    fs::write(&path, format!("{id}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn saved_kinds(dir: &Path) -> BTreeSet<ContentKind> {

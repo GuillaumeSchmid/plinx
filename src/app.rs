@@ -5,17 +5,34 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use egui::{CentralPanel, ComboBox, Context, Panel, RichText, ScrollArea, Ui};
+use egui::{
+    Align, CentralPanel, ComboBox, Context, Id, Key, KeyboardShortcut, Layout, MenuBar, Modal,
+    Modifiers, Panel, RichText, ScrollArea, TextEdit, Ui, ViewportCommand,
+};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
 use crate::config::Config;
 use crate::library::{
     AUDIO_STEM, Library, NoteMeta, SUMMARY_FILE, TRANSCRIPT_FILE, display_folder, parse_folder,
-    write_meta_if_missing,
+    write_id_if_missing, write_meta_if_missing,
 };
 use crate::plaud::{Backend, ContentKind, FileDetails, FileEntry, PAGE_SIZE, Result};
 
 type Job = Box<dyn FnOnce() + Send>;
+
+/// Makes the backend for a `plaud` executable (an empty path: the default one).
+type BackendFactory = Box<dyn Fn(&Path) -> Arc<dyn Backend>>;
+
+/// Opens the parameters dialog.
+const PARAMETERS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+
+/// Which of the app's executors runs a job.
+#[derive(Clone, Copy)]
+enum Pool {
+    Background,
+    Foreground,
+    Sync,
+}
 
 /// Where backend calls run.
 pub enum Executor {
@@ -115,6 +132,15 @@ pub enum Tab {
     Transcript,
 }
 
+/// What the user is editing in the parameters dialog, applied on OK.
+struct Parameters {
+    notes_root: String,
+    plaud_bin: String,
+    download_all_at_start: bool,
+    /// Why the last OK was refused.
+    error: Option<String>,
+}
+
 enum Msg {
     Page {
         generation: u64,
@@ -143,10 +169,14 @@ enum Msg {
 
 pub struct PlinxApp {
     backend: Arc<dyn Backend>,
+    /// Rebuilds `backend` when the `plaud` executable setting changes.
+    make_backend: Option<BackendFactory>,
     /// Listing and details.
     background: Executor,
     /// What the user asked for: content to view and downloads.
     foreground: Executor,
+    /// Downloads of everything not saved yet, at startup.
+    sync: Executor,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 
@@ -169,8 +199,17 @@ pub struct PlinxApp {
     library: Library,
     /// Subfolder (relative to the root) where new notes are saved.
     target_folder: PathBuf,
+    /// The `plaud` executable setting; empty for the default one.
+    plaud_bin: PathBuf,
+    /// The setting: download everything not saved yet, once per session.
+    download_all_at_start: bool,
+    /// Whether that download is still to do in this session.
+    download_all_pending: bool,
+    /// Whether the user was told that the notes folder is missing for it.
+    missing_root_reported: bool,
+    /// The parameters dialog, when open.
+    parameters: Option<Parameters>,
     filter: Filter,
-    root_input: String,
     new_folder_input: String,
     /// The outcome of the last folder operation.
     notice: Option<Result<String>>,
@@ -178,53 +217,95 @@ pub struct PlinxApp {
 
 impl PlinxApp {
     /// An app that runs backend calls on worker threads, with the user's saved settings.
-    pub fn new(backend: impl Backend) -> Self {
-        let app = Self::with_executors(backend, Executor::pool(4), Executor::pool(3));
-        match Config::default_path() {
+    /// `make_backend` builds the backend for the `plaud` executable setting (an empty
+    /// path when there is none), at startup and whenever the user changes it.
+    pub fn new<B: Backend>(make_backend: impl Fn(&Path) -> B + 'static) -> Self {
+        let backend = make_backend(Path::new(""));
+        let app = Self::with_executors(
+            backend,
+            Executor::pool(4),
+            Executor::pool(3),
+            Executor::pool(2),
+        );
+        let app = match Config::default_path() {
             Some(path) => app.with_config_file(path),
             None => app,
-        }
+        };
+        app.with_backend_factory(make_backend)
     }
 
     /// An app that runs backend calls inline, during the frame (for tests).
     pub fn new_inline(backend: impl Backend) -> Self {
-        Self::with_executors(backend, Executor::Inline, Executor::Inline)
+        Self::with_executors(
+            backend,
+            Executor::Inline,
+            Executor::Inline,
+            Executor::Inline,
+        )
     }
 
     /// Loads settings from `path`, and saves them there when they change.
     pub fn with_config_file(mut self, path: PathBuf) -> Self {
         let config = Config::load(&path);
         self.config_path = Some(path);
-        self.apply_config(config);
+        self.library = Library::scan(config.notes_root);
+        self.target_folder = config.target_folder;
+        self.download_all_at_start = config.download_all_at_start;
+        self.download_all_pending = config.download_all_at_start;
+        if config.plaud_bin != self.plaud_bin {
+            self.plaud_bin = config.plaud_bin;
+            self.rebuild_backend();
+        }
         self
     }
 
     /// Uses `root` as the notes root, without saving it.
     pub fn with_notes_root(mut self, root: impl Into<PathBuf>) -> Self {
-        let config = Config {
-            notes_root: root.into(),
-            target_folder: PathBuf::new(),
-        };
-        self.apply_config(config);
+        self.library = Library::scan(root.into());
+        self.target_folder = PathBuf::new();
         self
     }
 
-    fn apply_config(&mut self, config: Config) {
-        self.root_input = config.notes_root.display().to_string();
-        self.library = Library::scan(config.notes_root);
-        self.target_folder = config.target_folder;
+    /// Builds the backend with `make_backend` from the `plaud` executable setting (an
+    /// empty path when there is none), now if there is one and whenever it changes.
+    pub fn with_backend_factory<B: Backend>(
+        mut self,
+        make_backend: impl Fn(&Path) -> B + 'static,
+    ) -> Self {
+        self.make_backend = Some(Box::new(move |program| Arc::new(make_backend(program))));
+        if !self.plaud_bin.as_os_str().is_empty() {
+            self.rebuild_backend();
+        }
+        self
+    }
+
+    fn rebuild_backend(&mut self) {
+        if let Some(make_backend) = &self.make_backend {
+            self.backend = make_backend(&self.plaud_bin);
+        }
+    }
+
+    /// Whether to download everything not saved yet once the recordings are listed (not
+    /// saved; the config file's setting otherwise).
+    pub fn with_download_all_at_start(mut self, on: bool) -> Self {
+        self.download_all_at_start = on;
+        self.download_all_pending = on;
+        self
     }
 
     pub fn with_executors(
         backend: impl Backend,
         background: Executor,
         foreground: Executor,
+        sync: Executor,
     ) -> Self {
         let (tx, rx) = channel();
         Self {
             backend: Arc::new(backend),
+            make_backend: None,
             background,
             foreground,
+            sync,
             tx,
             rx,
             started: false,
@@ -240,8 +321,12 @@ impl PlinxApp {
             config_path: None,
             library: Library::default(),
             target_folder: PathBuf::new(),
+            plaud_bin: PathBuf::new(),
+            download_all_at_start: false,
+            download_all_pending: false,
+            missing_root_reported: false,
+            parameters: None,
             filter: Filter::All,
-            root_input: String::new(),
             new_folder_input: String::new(),
             notice: None,
         }
@@ -264,11 +349,14 @@ impl PlinxApp {
         &self.target_folder
     }
 
+    /// The `plaud` executable setting; empty for the default one.
+    pub fn plaud_bin(&self) -> &Path {
+        &self.plaud_bin
+    }
+
     /// Switches to another notes root, reads it and saves the setting.
     pub fn set_notes_root(&mut self, root: impl Into<PathBuf>) {
-        let root = root.into();
-        self.root_input = root.display().to_string();
-        self.library = Library::scan(root);
+        self.library = Library::scan(root.into());
         if !self.library.folders().contains(&self.target_folder) {
             self.target_folder = PathBuf::new();
         }
@@ -284,6 +372,60 @@ impl PlinxApp {
         self.save_config();
     }
 
+    /// Runs another `plaud` executable (empty: the default one), lists the recordings
+    /// again with it and saves the setting.
+    pub fn set_plaud_bin(&mut self, program: impl Into<PathBuf>) {
+        self.plaud_bin = program.into();
+        self.rebuild_backend();
+        // Fetched again with the new executable: it may see other recordings, or work
+        // where the previous one failed.
+        self.contents.clear();
+        self.started = false;
+        self.save_config();
+    }
+
+    /// Opens the parameters dialog, filled with the current settings.
+    pub fn open_parameters(&mut self) {
+        self.parameters = Some(Parameters {
+            notes_root: self.library.root().display().to_string(),
+            plaud_bin: self.plaud_bin.display().to_string(),
+            download_all_at_start: self.download_all_at_start,
+            error: None,
+        });
+    }
+
+    /// Applies what was typed in the parameters dialog.
+    fn apply_parameters(
+        &mut self,
+        notes_root: &str,
+        plaud_bin: &str,
+        download_all_at_start: bool,
+    ) -> Result<()> {
+        let root = expand_home(notes_root.trim());
+        if root.as_os_str().is_empty() {
+            return Err("choose a notes folder".to_owned());
+        }
+        let program = expand_home(plaud_bin.trim());
+        // A bare name is looked up on PATH; a path must lead to the executable.
+        if program.components().count() > 1 && !program.is_file() {
+            return Err(format!("{} is not a file", program.display()));
+        }
+        if root != self.library.root() {
+            self.set_notes_root(root);
+        }
+        if program != self.plaud_bin {
+            self.set_plaud_bin(program);
+        }
+        if download_all_at_start != self.download_all_at_start {
+            self.download_all_at_start = download_all_at_start;
+            if !download_all_at_start {
+                self.download_all_pending = false;
+            }
+            self.save_config();
+        }
+        Ok(())
+    }
+
     fn save_config(&mut self) {
         let Some(path) = &self.config_path else {
             return;
@@ -291,6 +433,8 @@ impl PlinxApp {
         let config = Config {
             notes_root: self.library.root().to_owned(),
             target_folder: self.target_folder.clone(),
+            plaud_bin: self.plaud_bin.clone(),
+            download_all_at_start: self.download_all_at_start,
         };
         if let Err(e) = config.save(path) {
             self.notice = Some(Err(e));
@@ -346,16 +490,16 @@ impl PlinxApp {
     fn spawn(
         &self,
         ctx: &Context,
-        foreground: bool,
+        pool: Pool,
         work: impl FnOnce(&dyn Backend) -> Msg + Send + 'static,
     ) {
         let backend = Arc::clone(&self.backend);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let executor = if foreground {
-            &self.foreground
-        } else {
-            &self.background
+        let executor = match pool {
+            Pool::Background => &self.background,
+            Pool::Foreground => &self.foreground,
+            Pool::Sync => &self.sync,
         };
         executor.spawn(Box::new(move || {
             let _ = tx.send(work(&*backend));
@@ -373,7 +517,7 @@ impl PlinxApp {
 
     fn request_page(&self, ctx: &Context, page: u32) {
         let generation = self.generation;
-        self.spawn(ctx, false, move |b| Msg::Page {
+        self.spawn(ctx, Pool::Background, move |b| Msg::Page {
             generation,
             page,
             result: b.list_page(page, PAGE_SIZE),
@@ -387,7 +531,7 @@ impl PlinxApp {
         }
         self.contents.insert(key, Loadable::Loading);
         let id = id.to_owned();
-        self.spawn(ctx, true, move |b| {
+        self.spawn(ctx, Pool::Foreground, move |b| {
             let result = match kind {
                 ContentKind::Summary => b.summary(&id),
                 ContentKind::Transcript => b.transcript(&id),
@@ -400,6 +544,10 @@ impl PlinxApp {
     /// Downloads one piece of content of one recording into its note: the existing one,
     /// or a new one in the target folder.
     pub fn start_download(&mut self, ctx: &Context, id: &str, kind: ContentKind) {
+        self.download_in(ctx, id, kind, Pool::Foreground);
+    }
+
+    fn download_in(&mut self, ctx: &Context, id: &str, kind: ContentKind, pool: Pool) {
         let key = (id.to_owned(), kind);
         if self.downloads.get(&key) == Some(&Loadable::Loading) {
             return;
@@ -431,7 +579,7 @@ impl PlinxApp {
         };
         self.downloads.insert(key, Loadable::Loading);
         let id = id.to_owned();
-        self.spawn(ctx, true, move |b| {
+        self.spawn(ctx, pool, move |b| {
             let result = download(b, kind, &root.join(&dir), &meta, cached);
             Msg::Downloaded {
                 id,
@@ -462,7 +610,7 @@ impl PlinxApp {
                                 entry,
                                 details: Loadable::Loading,
                             });
-                            self.spawn(ctx, false, move |b| Msg::Details {
+                            self.spawn(ctx, Pool::Background, move |b| Msg::Details {
                                 generation,
                                 result: b.details(&id),
                                 id,
@@ -507,6 +655,64 @@ impl PlinxApp {
         }
     }
 
+    /// Once per session, when the recordings and their details are known and the notes
+    /// folder exists: downloads everything not saved yet, each recording into its note,
+    /// and gives every existing note its id file.
+    fn download_all(&mut self, ctx: &Context) {
+        let listed = self.listing == Loadable::Ready(())
+            && self.files.iter().all(|r| r.details != Loadable::Loading);
+        if !self.download_all_pending || !listed {
+            return;
+        }
+        let root = self.library.root().to_owned();
+        if !root.is_dir() {
+            if !self.missing_root_reported {
+                self.missing_root_reported = true;
+                self.notice = Some(Err(format!(
+                    "Not downloading all recordings: {} does not exist \
+                     (create it or choose another one in File > Parameters…)",
+                    root.display()
+                )));
+            }
+            return;
+        }
+        self.download_all_pending = false;
+        let mut todo = Vec::new();
+        let mut errors = Vec::new();
+        for row in &self.files {
+            let Some(details) = row.details() else {
+                continue; // details failed: what is available is unknown
+            };
+            let id = &row.entry.id;
+            let note = self.library.note(id);
+            if let Some(note) = note
+                && let Err(e) = write_id_if_missing(&root.join(&note.dir), id)
+            {
+                errors.push(e);
+            }
+            for kind in ContentKind::ALL {
+                let saved = note.is_some_and(|n| n.saved.contains(&kind));
+                if kind.available_in(details)
+                    && !saved
+                    && !self.downloads.contains_key(&(id.clone(), kind))
+                {
+                    todo.push((id.clone(), kind));
+                }
+            }
+        }
+        self.notice = match (errors.first(), todo.len()) {
+            (Some(e), _) => Some(Err(e.clone())),
+            (None, 0) => Some(Ok("All recordings are saved".to_owned())),
+            (None, n) => Some(Ok(format!(
+                "Downloading {n} missing file(s) into {}",
+                root.display()
+            ))),
+        };
+        for (id, kind) in todo {
+            self.download_in(ctx, &id, kind, Pool::Sync);
+        }
+    }
+
     /// Most recent first.
     fn sort(&mut self) {
         self.files.sort_by(|a, b| {
@@ -523,6 +729,11 @@ impl PlinxApp {
         if !self.started {
             self.refresh(&ctx);
         }
+        self.download_all(&ctx);
+        if self.parameters.is_none() && ctx.input_mut(|i| i.consume_shortcut(&PARAMETERS_SHORTCUT))
+        {
+            self.open_parameters();
+        }
 
         Panel::top("top").show(ui, |ui| self.top_bar(ui));
         Panel::bottom("actions").show(ui, |ui| self.actions_bar(ui));
@@ -531,9 +742,130 @@ impl PlinxApp {
             .min_size(280.0)
             .show(ui, |ui| self.file_list(ui));
         CentralPanel::default().show(ui, |ui| self.detail_view(ui));
+        self.parameters_dialog(&ctx);
+    }
+
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                let shortcut = ui.ctx().format_shortcut(&PARAMETERS_SHORTCUT);
+                if ui
+                    .add(egui::Button::new("Parameters…").shortcut_text(shortcut))
+                    .clicked()
+                {
+                    self.open_parameters();
+                }
+                if ui.button("Rescan notes folder").clicked() {
+                    self.set_notes_root(self.library.root().to_owned());
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+            });
+        });
+    }
+
+    fn parameters_dialog(&mut self, ctx: &Context) {
+        let Some(params) = &mut self.parameters else {
+            return;
+        };
+        // `Some(true)` for OK, `Some(false)` for Cancel.
+        let mut choice = None;
+        Modal::new(Id::unique("parameters")).show(ctx, |ui| {
+            ui.set_width(620.0);
+            ui.heading("Parameters");
+            ui.add_space(8.0);
+            let mut entered = false;
+            let hint = |ui: &mut Ui, text: &str| {
+                ui.label("");
+                ui.label(RichText::new(text).small().weak());
+                ui.end_row();
+            };
+            egui::Grid::new("parameters_grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    for (label, value, hint_text, help) in [
+                        (
+                            "Notes folder:",
+                            &mut params.notes_root,
+                            "~/Documents/Plaud",
+                            "Where audio, summaries and transcripts are saved, \
+                             and where saved notes are looked for.",
+                        ),
+                        (
+                            "Plaud executable:",
+                            &mut params.plaud_bin,
+                            "automatic",
+                            "Path of the `plaud` command line tool. Empty: $PLAUD_BIN, \
+                             else `plaud` on PATH, else the newest one installed with nvm.",
+                        ),
+                    ] {
+                        let label = ui.label(label);
+                        let edit = ui
+                            .add(
+                                TextEdit::singleline(value)
+                                    .hint_text(hint_text)
+                                    .desired_width(480.0),
+                            )
+                            .labelled_by(label.id);
+                        entered |= edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.end_row();
+                        hint(ui, help);
+                    }
+                });
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut params.download_all_at_start,
+                "Download all recordings at startup",
+            );
+            ui.label(
+                RichText::new(
+                    "Once the recordings are listed, saves the audio, summary and transcript \
+                     of each one that is not saved yet into its own folder of the notes folder.",
+                )
+                .small()
+                .weak(),
+            );
+            if let Some(e) = &params.error {
+                ui.add_space(4.0);
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("OK").clicked() || entered {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if choice.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            choice = Some(false);
+        }
+        match choice {
+            None => {}
+            Some(false) => self.parameters = None,
+            Some(true) => {
+                let (root, program) = (params.notes_root.clone(), params.plaud_bin.clone());
+                let all = params.download_all_at_start;
+                match self.apply_parameters(&root, &program, all) {
+                    Ok(()) => self.parameters = None,
+                    Err(e) => {
+                        if let Some(params) = &mut self.parameters {
+                            params.error = Some(e);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        self.menu_bar(ui);
         ui.horizontal(|ui| {
             ui.heading("Plinx");
             ui.label("Plaud recordings");
@@ -573,20 +905,6 @@ impl PlinxApp {
     fn actions_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let label = ui.label("Notes root:");
-            let edit = ui
-                .add(egui::TextEdit::singleline(&mut self.root_input).desired_width(420.0))
-                .labelled_by(label.id);
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Use this root").clicked() || entered {
-                let root = expand_home(self.root_input.trim());
-                self.set_notes_root(root);
-            }
-            if ui.button("Rescan").clicked() {
-                self.set_notes_root(self.library.root().to_owned());
-            }
-        });
-        ui.horizontal(|ui| {
             let label = ui.label("Save new notes in:");
             let mut target = self.target_folder.clone();
             let combo = ComboBox::from_id_salt("target_folder")
@@ -605,16 +923,18 @@ impl PlinxApp {
             if target != self.target_folder {
                 self.set_target_folder(target);
             }
+            ui.label(RichText::new(format!("of {}", self.library.root().display())).weak())
+                .on_hover_text("Change the notes folder in File > Parameters…");
             ui.separator();
             let label = ui.label("New subfolder:");
             let edit = ui
                 .add(
-                    egui::TextEdit::singleline(&mut self.new_folder_input)
+                    TextEdit::singleline(&mut self.new_folder_input)
                         .hint_text("Projects/Tweezer")
                         .desired_width(200.0),
                 )
                 .labelled_by(label.id);
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if ui.button("Create").clicked() || entered {
                 let input = std::mem::take(&mut self.new_folder_input);
                 self.create_folder(&input);
@@ -1018,6 +1338,7 @@ fn download(
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     // First, so the folder is recognized as this recording's note from now on.
     write_meta_if_missing(dir, meta)?;
+    write_id_if_missing(dir, &meta.id)?;
     let id = meta.id.as_str();
     let (file, text) = match kind {
         ContentKind::Audio => return backend.download_audio(id, &dir.join(AUDIO_STEM)),

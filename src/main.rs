@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use plinx::{CliBackend, PlinxApp};
 
 struct Plinx(PlinxApp);
@@ -8,10 +10,17 @@ impl eframe::App for Plinx {
     }
 }
 
+/// Runs `program`, the executable set in the parameters. When there is none, `PLAUD_BIN`
+/// points at another `plaud` executable; the default is the one on PATH, else the one
+/// installed with nvm.
+fn backend(program: &Path) -> CliBackend {
+    if !program.as_os_str().is_empty() {
+        return CliBackend::new(program);
+    }
+    std::env::var_os("PLAUD_BIN").map_or_else(CliBackend::default, CliBackend::new)
+}
+
 fn main() -> eframe::Result {
-    // `PLAUD_BIN` points at another `plaud` executable; the default is the one on PATH,
-    // else the one installed with nvm.
-    let backend = std::env::var_os("PLAUD_BIN").map_or_else(CliBackend::default, CliBackend::new);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Plinx")
@@ -21,6 +30,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Plinx",
         options,
-        Box::new(move |_cc| Ok(Box::new(Plinx(PlinxApp::new(backend))))),
+        Box::new(|_cc| Ok(Box::new(Plinx(PlinxApp::new(backend))))),
     )
 }
