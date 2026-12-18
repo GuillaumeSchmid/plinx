@@ -32,6 +32,9 @@ pub const KNOWLEDGE_FILE: &str = "CLAUDE.md";
 /// The folder at the root where Claude writes the state of the projects, one file per
 /// subject. It is not a subfolder for notes.
 pub const PROJECTS_DIR: &str = "notes";
+/// At the root: the right spelling of the names and terms of the notes, one per line, kept
+/// by Claude and uploaded to Plaud as custom vocabulary.
+pub const VOCABULARY_FILE: &str = "vocabulary.txt";
 /// At the root: the recordings downloaded and their note folders (see the module docs).
 pub const INDEX_FILE: &str = "idx";
 /// Audio is saved as `audio.<ext>`, the extension depending on the source.
@@ -256,6 +259,59 @@ impl Library {
             folder.pop();
         }
         Ok(())
+    }
+
+    /// The id of the note whose folder is `dir` (relative to the root).
+    pub fn note_at(&self, dir: &Path) -> Option<&str> {
+        self.notes
+            .iter()
+            .find(|(_, n)| n.dir == dir)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// Renames the folder of the note `id` to `name` (sanitized), where it is; returns its
+    /// new folder (relative).
+    pub fn rename_note(&mut self, id: &str, name: &str) -> Result<PathBuf> {
+        let src = self
+            .notes
+            .get(id)
+            .ok_or("this recording has no saved note")?
+            .dir
+            .clone();
+        if name.trim().trim_matches('.').trim().is_empty() {
+            return Err(format!("“{name}” is not a usable folder name"));
+        }
+        let name = sanitize_file_name(name);
+        let dest = src.with_file_name(&name);
+        if dest == src {
+            return Ok(src);
+        }
+        if dest == Path::new(PROJECTS_DIR) {
+            return Err(format!("{PROJECTS_DIR} is reserved for the project notes"));
+        }
+        let (abs_src, abs_dest) = (self.root.join(&src), self.root.join(&dest));
+        // A change of case only is a rename on case-insensitive disks too.
+        let same_folder = name.to_lowercase()
+            == src
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+        if abs_dest.exists() && !same_folder {
+            return Err(format!("{} already exists", display_folder(&dest)));
+        }
+        fs::rename(&abs_src, &abs_dest).map_err(|e| {
+            format!(
+                "cannot rename {} to {}: {e}",
+                abs_src.display(),
+                abs_dest.display()
+            )
+        })?;
+        self.notes.get_mut(id).expect("checked above").dir = dest.clone();
+        if self.is_indexed(id) {
+            self.add_to_index(id)?;
+        }
+        Ok(dest)
     }
 
     /// Moves the note `id` into the subfolder `to`; returns its new folder (relative).
@@ -530,6 +586,40 @@ mod tests {
         assert!(lib2.is_indexed("f_a") && lib2.note("f_a").is_none());
         assert_eq!(lib2.index()["f_c"], Path::new("Some folder/Note x"));
         assert!(lib.is_indexed("f_b") && !lib.is_indexed("f_c"));
+    }
+
+    #[test]
+    fn renames_note_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        note(root, "Work/Pascal go review", "f_a", &["summary.md"]);
+        note(root, "Work/Other", "f_b", &[]);
+        note(root, "Top", "f_c", &[]);
+        let mut lib = Library::scan(root);
+        lib.add_to_index("f_a").unwrap();
+        assert_eq!(lib.note_at(Path::new("Work/Other")), Some("f_b"));
+        assert_eq!(lib.note_at(Path::new("Work")), None);
+
+        let dest = lib.rename_note("f_a", "PascalGo: review").unwrap();
+        assert_eq!(dest, Path::new("Work/PascalGo_ review"));
+        assert!(root.join("Work/PascalGo_ review/summary.md").is_file());
+        assert_eq!(lib.note_at(&dest), Some("f_a"));
+        assert_eq!(
+            fs::read_to_string(root.join(INDEX_FILE)).unwrap(),
+            "f_a\tWork/PascalGo_ review\n"
+        );
+        let err = lib.rename_note("f_a", "Other").unwrap_err();
+        assert!(err.contains("/Work/Other already exists"), "{err}");
+        assert!(lib.rename_note("f_c", "notes").is_err());
+        assert!(lib.rename_note("f_a", "  ").is_err());
+        assert_eq!(
+            lib.rename_note("f_b", "other").unwrap(),
+            Path::new("Work/other")
+        );
+        assert_eq!(
+            Library::scan(root).note("f_b").unwrap().dir,
+            Path::new("Work/other")
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use plinx::PlinxApp;
 use plinx::acp::{Assistant, Event, Sandbox, Session, SessionConfig};
 use plinx::app::{Entry, Loadable};
-use plinx::plaud::{Backend, ContentKind, FileDetails, FileEntry, Page, Result};
+use plinx::plaud::{Backend, ContentKind, FileDetails, FileEntry, Page, Result, VocabularyUpload};
 use tempfile::TempDir;
 
 struct Recording {
@@ -29,6 +29,9 @@ struct MockBackend {
     /// Audio downloads so far; the first `audio_failures` of them fail.
     audio_calls: Arc<AtomicU32>,
     audio_failures: u32,
+    /// Whether vocabulary can be uploaded, and the vocabularies uploaded.
+    takes_vocabulary: bool,
+    vocabularies: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockBackend {
@@ -128,6 +131,21 @@ impl Backend for MockBackend {
         let path = dest_stem.with_extension("ogg");
         std::fs::write(&path, format!("audio of {id}")).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    fn upload_vocabulary(&self, file: &Path) -> Result<VocabularyUpload> {
+        self.vocabulary_upload(file)
+    }
+}
+
+impl MockBackend {
+    fn vocabulary_upload(&self, file: &Path) -> Result<VocabularyUpload> {
+        if !self.takes_vocabulary {
+            return Ok(VocabularyUpload::Unsupported("not with this mock".into()));
+        }
+        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        self.vocabularies.lock().unwrap().push(text);
+        Ok(VocabularyUpload::Uploaded("saved".into()))
     }
 }
 
@@ -1314,4 +1332,119 @@ fn chat_about_the_notes() {
     // The next message starts a new conversation.
     send_to_claude(&mut harness, "What did we decide?");
     assert_eq!(*turns.lock().unwrap(), [1, 2, 1]);
+}
+
+/// The informative lines of the conversation.
+fn infos(harness: &Harness<'static, PlinxApp>) -> Vec<String> {
+    harness
+        .state()
+        .conversation()
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Event(Event::Info(text)) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn claude_renames_the_folder_and_the_vocabulary_is_uploaded() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Inbox/Old meting", "f_a");
+    std::fs::write(root.path().join("idx"), "f_a\tInbox/Old meting\n").unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let claude = MockAssistant::new(move |turn, _| {
+        let vocabulary = base.join("vocabulary.txt");
+        assert!(turn.sandbox.can_write(&vocabulary));
+        assert!(turn.prompt.contains("## Renames"));
+        std::fs::write(&vocabulary, "PascalGo\nOCAM\n").unwrap();
+        Ok(format!(
+            "Fixed two terms.\n\n## Renames\n\
+             - `{}` -> Old meeting\n- Inbox/Nope -> Something\n",
+            base.join("Inbox/Old meting").display()
+        ))
+    });
+    let backend = MockBackend {
+        takes_vocabulary: true,
+        ..MockBackend::sample()
+    };
+    let vocabularies = Arc::clone(&backend.vocabularies);
+    let app = PlinxApp::new_inline(backend)
+        .with_notes_root(root.path())
+        .with_assistant(claude);
+    let mut harness = harness_with(app);
+    harness.get_by_label("Oldest meeting").click();
+    harness.run();
+    harness.get_by_label("Check summary with Claude").click();
+    harness.run();
+
+    let note = root.path().join("Inbox/Old meeting");
+    assert!(note.join("review.md").is_file() && note.join("summary.md").is_file());
+    assert!(!root.path().join("Inbox/Old meting").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("idx")).unwrap(),
+        "f_a\tInbox/Old meeting\n"
+    );
+    assert_eq!(*vocabularies.lock().unwrap(), ["PascalGo\nOCAM\n"]);
+    assert_eq!(
+        infos(&harness),
+        [
+            "Renamed /Inbox/Old meting to /Inbox/Old meeting",
+            "Not renamed: /Inbox/Nope is not a recording folder",
+            "The note's folder was renamed: this conversation ends",
+            "Uploaded the vocabulary to Plaud (2 terms)",
+        ]
+    );
+    // Its session could only write in the old folder.
+    assert!(!harness.state().conversation_is_open());
+    assert!(harness.state().conversation().contains(&Entry::Ended));
+    // The renamed note is still that recording's.
+    harness.get_by_label_contains("Download again").click();
+    harness.run();
+    assert!(note.join("audio.ogg").is_file());
+}
+
+#[test]
+fn vocabulary_is_uploaded_only_when_claude_changes_it() {
+    let root = tempfile::tempdir().unwrap();
+    existing_note(root.path(), "Old", "f_a");
+    let base = root.path().canonicalize().unwrap();
+    let claude = MockAssistant::new(move |turn, _| {
+        if turn.prompt.ends_with("Add PascalGo") {
+            std::fs::write(base.join("vocabulary.txt"), "PascalGo\n").unwrap();
+        }
+        Ok("Done.".into())
+    });
+    let app = PlinxApp::new_inline(MockBackend::sample())
+        .with_notes_root(root.path())
+        .with_assistant(claude);
+    let mut harness = harness_with(app);
+    open_claude_menu(&mut harness);
+    assert!(
+        harness
+            .get_by_label("Upload the vocabulary to Plaud")
+            .accesskit_node()
+            .is_disabled()
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    harness.get_by_label("Claude conversation").click();
+    harness.run();
+
+    send_to_claude(&mut harness, "Hello");
+    assert!(infos(&harness).is_empty());
+    send_to_claude(&mut harness, "Add PascalGo");
+    // This backend (like today's plaud CLI) cannot take it: the file is kept for later.
+    let unsupported =
+        "Vocabulary: 1 terms in vocabulary.txt, not uploaded to Plaud: not with this mock";
+    assert_eq!(infos(&harness), [unsupported]);
+    send_to_claude(&mut harness, "Add PascalGo");
+    assert_eq!(infos(&harness).len(), 1, "unchanged: not uploaded again");
+
+    open_claude_menu(&mut harness);
+    harness
+        .get_by_label("Upload the vocabulary to Plaud")
+        .click();
+    harness.run();
+    assert_eq!(infos(&harness), [unsupported, unsupported]);
 }

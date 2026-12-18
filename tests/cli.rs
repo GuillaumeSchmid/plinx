@@ -77,3 +77,16 @@ fn real_cli_downloads_audio() {
     println!("{} -> {} ({size} bytes)", short.id, path.display());
     assert!(size > 10_000);
 }
+
+#[test]
+#[ignore = "needs a `plaud` CLI"]
+fn real_cli_cannot_upload_vocabulary_yet() {
+    use plinx::plaud::VocabularyUpload;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("vocabulary.txt");
+    std::fs::write(&file, "PascalGo\n").unwrap();
+    let result = CliBackend::default().upload_vocabulary(&file).expect("help");
+    println!("{result:?}");
+    // Fails once a CLI can: then check the command Plinx runs (`upload_vocabulary`).
+    assert!(matches!(result, VocabularyUpload::Unsupported(_)));
+}

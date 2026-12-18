@@ -87,6 +87,15 @@ impl fmt::Display for ContentKind {
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// What uploading the vocabulary did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VocabularyUpload {
+    /// Plaud has it; what the CLI said.
+    Uploaded(String),
+    /// Plaud cannot be given vocabulary this way (yet); why.
+    Unsupported(String),
+}
+
 /// Everything the UI needs from Plaud. Implemented by [`CliBackend`], and by mocks in tests.
 pub trait Backend: Send + Sync + 'static {
     /// A page of recordings, newest first: the first one without a cursor, the next ones
@@ -100,6 +109,13 @@ pub trait Backend: Send + Sync + 'static {
     /// Download the audio to `dest_stem` plus an extension chosen by the backend;
     /// returns the written path.
     fn download_audio(&self, id: &str, dest_stem: &Path) -> Result<PathBuf>;
+    /// Sends the custom vocabulary in `file` (one term per line) to Plaud.
+    fn upload_vocabulary(&self, file: &Path) -> Result<VocabularyUpload> {
+        let _ = file;
+        Ok(VocabularyUpload::Unsupported(
+            "this backend cannot upload vocabulary".to_owned(),
+        ))
+    }
 }
 
 /// Runs the `plaud` executable: its `recordings` commands, or for a CLI too old to have
@@ -264,6 +280,36 @@ impl Backend for CliBackend {
         download_url(&url, &dest)?;
         Ok(dest)
     }
+
+    /// No plaud CLI has a vocabulary command yet (0.3.21). This one uses it as soon as the
+    /// CLI has one: `plaud vocabulary <set|replace|upload|import|sync>`, with the file as
+    /// `--file <path>` if the command has that option, else as its argument. To check
+    /// against the real command when it comes.
+    fn upload_vocabulary(&self, file: &Path) -> Result<VocabularyUpload> {
+        if !has_command(&self.run(&["--help"])?, "vocabulary") {
+            return Ok(VocabularyUpload::Unsupported(
+                "the plaud CLI has no vocabulary command yet".to_owned(),
+            ));
+        }
+        let help = self.run(&["vocabulary", "--help"])?;
+        let Some(sub) = ["set", "replace", "upload", "import", "sync"]
+            .into_iter()
+            .find(|sub| has_command(&help, sub))
+        else {
+            return Err(format!(
+                "Plinx does not know this plaud vocabulary command: {}",
+                help.trim()
+            ));
+        };
+        let path = file.to_string_lossy();
+        let mut args = vec!["vocabulary", sub];
+        if self.run(&["vocabulary", sub, "--help"])?.contains("--file") {
+            args.push("--file");
+        }
+        args.push(&path);
+        let out = self.run(&args)?;
+        Ok(VocabularyUpload::Uploaded(out.trim().to_owned()))
+    }
 }
 
 /// The `plaud` executable to run: `plaud` itself when it is on PATH, else the one of the
@@ -399,6 +445,15 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+/// Whether the help text of a command lists the subcommand `name`.
+fn has_command(help: &str, name: &str) -> bool {
+    help.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '|', '[', '<']))
+    })
 }
 
 /// The JSON printed by a `--json` command (some CLIs print a line before it).
@@ -928,6 +983,42 @@ esac
             cli.transcript("f_1").unwrap_err(),
             "[UNSUPPORTED] recordings content f_1 --content-id c_t --limit 500 --json is not available"
         );
+    }
+
+    #[test]
+    fn uploads_vocabulary_once_the_cli_can() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("vocabulary.txt");
+        let plaud = tmp.path().join("plaud");
+        // Today's CLI: no vocabulary command.
+        executable(
+            &plaud,
+            "#!/bin/sh\nprintf '%s\\n' 'Commands:' '  recordings      Read V2' '  version'\n",
+        );
+        assert_eq!(
+            CliBackend::new(&plaud).upload_vocabulary(&file).unwrap(),
+            VocabularyUpload::Unsupported("the plaud CLI has no vocabulary command yet".into())
+        );
+        // A future one.
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "--help") echo "  vocabulary [options]  Manage custom vocabulary" ;;
+  "vocabulary --help") printf '%s\n' "  list" "  set [options]  Replace the vocabulary" ;;
+  "vocabulary set --help") echo "  --file <path>" ;;
+  "vocabulary set --file {file}") echo "✓ 12 terms saved" ;;
+  *) echo "✗ [BAD] $*" >&2; exit 1 ;;
+esac
+"#,
+            file = file.display()
+        );
+        executable(&plaud, &script);
+        assert_eq!(
+            CliBackend::new(&plaud).upload_vocabulary(&file).unwrap(),
+            VocabularyUpload::Uploaded("✓ 12 terms saved".into())
+        );
+        assert!(has_command("  set|replace <file>", "set"));
+        assert!(!has_command("  settings", "set"));
     }
 
     #[test]

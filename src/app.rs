@@ -18,10 +18,12 @@ use crate::acp::{Assistant, Event, Sandbox, Session, SessionConfig};
 use crate::config::{Config, expand_home};
 use crate::library::{
     AUDIO_STEM, INDEX_FILE, KNOWLEDGE_FILE, Library, NoteMeta, ORIGINAL_SUMMARY_FILE, PROJECTS_DIR,
-    REVIEW_FILE, SUMMARY_FILE, TRANSCRIPT_FILE, display_folder, parse_folder, write_id_if_missing,
-    write_meta, write_meta_if_missing,
+    REVIEW_FILE, SUMMARY_FILE, TRANSCRIPT_FILE, VOCABULARY_FILE, display_folder, parse_folder,
+    write_id_if_missing, write_meta, write_meta_if_missing,
 };
-use crate::plaud::{Backend, ContentKind, FileDetails, FileEntry, PAGE_SIZE, Page, Result};
+use crate::plaud::{
+    Backend, ContentKind, FileDetails, FileEntry, PAGE_SIZE, Page, Result, VocabularyUpload,
+};
 use crate::prompts;
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -109,6 +111,8 @@ struct AgentRun {
     number: u64,
     job: AgentJob,
     cancel: Arc<AtomicBool>,
+    /// `vocabulary.txt` before the turn, to upload it if Claude changed it.
+    vocabulary_before: Option<String>,
 }
 
 /// Where backend calls run.
@@ -281,6 +285,10 @@ enum Msg {
     Agent {
         run: u64,
         event: Event,
+    },
+    Vocabulary {
+        terms: usize,
+        result: Result<VocabularyUpload>,
     },
     AgentDone {
         run: u64,
@@ -1022,7 +1030,22 @@ impl PlinxApp {
                     result,
                     session,
                 } if self.is_current_run(run) => {
-                    self.agent_done(result, session);
+                    self.agent_done(ctx, result, session);
+                }
+                Msg::Vocabulary { terms, result } => {
+                    let notice = match result {
+                        Ok(VocabularyUpload::Uploaded(_)) => {
+                            Ok(format!("Uploaded the vocabulary to Plaud ({terms} terms)"))
+                        }
+                        Ok(VocabularyUpload::Unsupported(why)) => Ok(format!(
+                            "Vocabulary: {terms} terms in {VOCABULARY_FILE}, not uploaded to \
+                             Plaud: {why}"
+                        )),
+                        Err(e) => Err(format!("Uploading the vocabulary failed: {e}")),
+                    };
+                    let line = notice.clone().unwrap_or_else(|e| e);
+                    self.conversation.push(Entry::Event(Event::Info(line)));
+                    self.notice = Some(notice);
                 }
                 Msg::Agent { .. } | Msg::AgentDone { .. } => {} // from a request given up
             }
@@ -1070,7 +1093,12 @@ impl PlinxApp {
         }
     }
 
-    fn agent_done(&mut self, result: Result<String>, session: Option<Box<dyn Session>>) {
+    fn agent_done(
+        &mut self,
+        ctx: &Context,
+        result: Result<String>,
+        session: Option<Box<dyn Session>>,
+    ) {
         let Some(run) = self.agent_run.take() else {
             return;
         };
@@ -1094,9 +1122,26 @@ impl PlinxApp {
         };
         self.notice = Some(notice);
         // A cancelled turn leaves the conversation open; any other failure ends it.
-        let alive =
+        let mut alive =
             session.is_some() && result.as_ref().map_or_else(|e| e == "cancelled", |_| true);
+        let renames = result.as_deref().map(prompts::renames).unwrap_or_default();
         self.conversation.push(Entry::Done(result));
+        if !renames.is_empty() {
+            let renamed = self.rename_folders(&renames);
+            if let AgentJob::Review { id } = &run.job
+                && renamed.contains(id)
+            {
+                // Its session may only write the files of the old folder.
+                alive = false;
+                self.conversation.push(Entry::Event(Event::Info(
+                    "The note's folder was renamed: this conversation ends".to_owned(),
+                )));
+            }
+        }
+        let vocabulary = std::fs::read_to_string(self.library.root().join(VOCABULARY_FILE)).ok();
+        if vocabulary.is_some() && vocabulary != run.vocabulary_before {
+            self.upload_vocabulary(ctx);
+        }
         match &mut self.open_conversation {
             Some(open) if alive => {
                 open.session = session;
@@ -1105,6 +1150,63 @@ impl PlinxApp {
             }
             _ => self.end_conversation(),
         }
+    }
+
+    /// Renames the note folders Claude asked for; returns the ids of the notes renamed.
+    fn rename_folders(&mut self, renames: &[(PathBuf, String)]) -> Vec<String> {
+        let root = self.library.root().to_owned();
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let mut renamed = Vec::new();
+        for (from, to) in renames {
+            let rel: PathBuf = from
+                .strip_prefix(&canonical)
+                .or_else(|_| from.strip_prefix(&root))
+                .unwrap_or(from)
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect();
+            let line = match self.library.note_at(&rel).map(str::to_owned) {
+                None => Err(format!(
+                    "{} is not a recording folder",
+                    display_folder(&rel)
+                )),
+                Some(id) if self.is_downloading(&id) => {
+                    Err(format!("{} is being downloaded", display_folder(&rel)))
+                }
+                Some(id) => self.library.rename_note(&id, to).map(|dest| {
+                    renamed.push(id);
+                    format!(
+                        "Renamed {} to {}",
+                        display_folder(&rel),
+                        display_folder(&dest)
+                    )
+                }),
+            };
+            let line = line.unwrap_or_else(|e| {
+                let e = format!("Not renamed: {e}");
+                self.notice = Some(Err(e.clone()));
+                e
+            });
+            self.conversation.push(Entry::Event(Event::Info(line)));
+        }
+        renamed
+    }
+
+    /// Sends `vocabulary.txt` to Plaud, if the plaud CLI can.
+    pub fn upload_vocabulary(&mut self, ctx: &Context) {
+        let file = self.library.root().join(VOCABULARY_FILE);
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            self.notice = Some(Err(format!(
+                "No vocabulary yet: Claude writes {} when it checks terms",
+                file.display()
+            )));
+            return;
+        };
+        let terms = text.lines().filter(|l| !l.trim().is_empty()).count();
+        self.spawn(ctx, Pool::Foreground, move |b| Msg::Vocabulary {
+            terms,
+            result: b.upload_vocabulary(&file),
+        });
     }
 
     /// Stops the agent of the open conversation; the next message starts a new one.
@@ -1157,7 +1259,11 @@ impl PlinxApp {
             return;
         }
         let name = self.recording_name(id);
-        let writable = [&note_dir.join(SUMMARY_FILE), Path::new(KNOWLEDGE_FILE)];
+        let writable = [
+            &note_dir.join(SUMMARY_FILE),
+            Path::new(KNOWLEDGE_FILE),
+            Path::new(VOCABULARY_FILE),
+        ];
         let sandbox = Sandbox::new(&root, &writable);
         let prompt = prompts::review_summary(sandbox.root(), &note_dir, &name);
         let title = format!("Check the summary of “{name}”");
@@ -1188,7 +1294,8 @@ impl PlinxApp {
             self.notice = Some(Err(why));
             return;
         }
-        let sandbox = Sandbox::new(&root, &[Path::new(PROJECTS_DIR), Path::new(KNOWLEDGE_FILE)]);
+        let writable = [PROJECTS_DIR, KNOWLEDGE_FILE, VOCABULARY_FILE].map(Path::new);
+        let sandbox = Sandbox::new(&root, &writable);
         let prompt = prompts::update_projects(sandbox.root());
         let title = "Update the project notes".to_owned();
         self.start_agent(ctx, AgentJob::Projects, title, prompt, sandbox, None);
@@ -1241,6 +1348,8 @@ impl PlinxApp {
             number: run,
             job: open.job.clone(),
             cancel: Arc::clone(&cancel),
+            vocabulary_before: std::fs::read_to_string(self.library.root().join(VOCABULARY_FILE))
+                .ok(),
         });
         self.conversation_open = true;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
@@ -1308,7 +1417,7 @@ impl PlinxApp {
             self.notice = Some(Err(format!("{} does not exist", root.display())));
             return;
         }
-        let sandbox = Sandbox::new(&root, &[Path::new(KNOWLEDGE_FILE)]);
+        let sandbox = Sandbox::new(&root, &[KNOWLEDGE_FILE, VOCABULARY_FILE].map(Path::new));
         let prompt = prompts::chat(sandbox.root(), message);
         let title = "Conversation about the notes".to_owned();
         self.start_agent(ctx, AgentJob::Chat, title, prompt, sandbox, None);
@@ -1479,6 +1588,19 @@ impl PlinxApp {
                     .clicked()
                 {
                     self.update_projects(&ctx);
+                }
+                let vocabulary = self.library.root().join(VOCABULARY_FILE).is_file();
+                if ui
+                    .add_enabled(
+                        vocabulary,
+                        egui::Button::new("Upload the vocabulary to Plaud"),
+                    )
+                    .on_disabled_hover_text(format!(
+                        "Claude writes {VOCABULARY_FILE} when it checks names and terms"
+                    ))
+                    .clicked()
+                {
+                    self.upload_vocabulary(&ctx);
                 }
                 ui.separator();
                 ui.checkbox(&mut self.conversation_open, "Show the conversation");
